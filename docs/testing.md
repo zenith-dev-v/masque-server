@@ -71,6 +71,12 @@ and run CI, formal verification, scheduled verification and the local
 `macos-arm64` check on the candidate commit.
 The formal workflow runs ASan and the otherwise ignored Linux resource-pressure
 test. The scheduled workflow covers Docker TUN forwarding and parser fuzzing.
+The release workflow can reuse successful CI and formal runs from `main` for
+the exact tagged commit. It verifies the formal evidence bundle's checksum and
+source revision. Missing or expired evidence triggers a fresh formal run.
+Optimized workspace tests and archive builds run in parallel. The release
+workflow still exercises the packaged Linux binaries on both architectures.
+CI builds Linux archives only on manual dispatch.
 An already cross-compiled pressure test can use
 `MASQUE_RESOURCE_SERVER_BIN=/absolute/path/to/masque-server` to launch the
 matching server executable after transfer to a disposable Linux environment.

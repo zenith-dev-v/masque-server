@@ -35,9 +35,13 @@ python3 verification/replay.py all
 The ordinary quality job runs the syntax inventory, obligation and guard
 checks, native table comparison with independent mutants, BFS, differential
 tests and Loom. The formal workflow runs on changes to the covered paths,
-on the default branch, weekly and as part of the release workflow. The
-scheduled workflow runs longer fuzzing and Linux TUN checks. The reusable
-formal workflow runs Rust ASan and resource pressure before release packaging. The native UBSan job enumerates instrumented BoringSSL C/C++ objects.
+on the default branch and weekly. A new revision of a PR cancels the previous
+PR run. The release workflow reuses successful formal evidence from the
+default branch for the exact release commit. If that evidence is unavailable,
+the release workflow calls the reusable formal workflow.
+The scheduled workflow runs longer fuzzing and Linux TUN checks. The formal
+workflow runs Rust ASan and resource pressure. The native UBSan job enumerates
+instrumented BoringSSL C/C++ objects.
 The ABI matrix compares Linux UAPI with Rust libc for GNU and musl on both
 aarch64 and x86_64. The socket message header offsets also come from native kernel BTF. Each job records its own target. To reproduce the arm64 Linux build-std exception, export `RUSTC_WRAPPER="$PWD/verification/asan-rustc.sh"` and use the pinned ASan workflow command with target `aarch64-unknown-linux-gnu`. The wrapper removes instrumentation only from compiler_builtins on that target. The x86_64 CI job applies its sanitizer flags to the build-std invocation.
 

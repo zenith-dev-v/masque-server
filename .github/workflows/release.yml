@@ -26,11 +26,16 @@ concurrency:
 
 jobs:
   verify:
-    name: Validate and test
+    name: Validate source and find prior checks
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       release_tag: ${{ steps.source.outputs.release_tag }}
+      ci_reused: ${{ steps.prior.outputs.ci_reused }}
+      formal_reused: ${{ steps.prior.outputs.formal_reused }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +52,81 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Find successful main runs for this source revision
+        id: prior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          successful_main_run() {
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs" \
+              -f branch=main -f head_sha="$BUILT_SHA" -f status=success \
+              -F per_page=100 |
+              jq -r --arg sha "$BUILT_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                [.workflow_runs[] | select(
+                  .head_sha == $sha and .head_branch == "main" and
+                  .head_repository.full_name == $repo and .status == "completed" and
+                  .conclusion == "success" and
+                  (.event == "push" or .event == "workflow_dispatch")
+                )] | max_by(.id) | .id // empty'
+          }
+
+          ci_run=$(successful_main_run ci.yml)
+          if [[ -n "$ci_run" ]]; then
+            echo "Reusing CI run $ci_run."
+            echo "ci_reused=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ci_reused=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          formal_run=$(successful_main_run formal-verification.yml)
+          if [[ -n "$formal_run" ]]; then
+            artifact=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$formal_run/artifacts" \
+              -f name=masque-verification-evidence |
+              jq -r '.artifacts[] | select(
+                .name == "masque-verification-evidence" and .expired == false
+              ) | .id')
+            if [[ -n "$artifact" ]]; then
+              evidence="$RUNNER_TEMP/release-evidence"
+              gh run download "$formal_run" --repo "$GITHUB_REPOSITORY" \
+                --name masque-verification-evidence --dir "$evidence"
+              (
+                cd "$evidence"
+                archive="masque-verification-$BUILT_SHA.tar.gz"
+                test -f "$archive"
+                sha256sum --check "$archive.sha256"
+                tar -xOf "$archive" manifest.json |
+                  jq -e --arg sha "$BUILT_SHA" '.source == $sha' >/dev/null
+              )
+              echo "Reusing formal verification run $formal_run."
+              echo "formal_reused=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "formal_reused=false" >> "$GITHUB_OUTPUT"
+
+      - name: Carry forward the verified evidence
+        if: steps.prior.outputs.formal_reused == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: masque-verification-evidence
+          path: |
+            ${{ runner.temp }}/release-evidence/masque-verification-${{ steps.source.outputs.sha }}.tar.gz
+            ${{ runner.temp }}/release-evidence/masque-verification-${{ steps.source.outputs.sha }}.tar.gz.sha256
+          if-no-files-found: error
+
+  test:
+    name: Test optimized workspace
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.sha }}
+
       - name: Prepare build tools
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -56,6 +136,7 @@ jobs:
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Run Tier 1 quality gates
+        if: needs.verify.outputs.ci_reused != 'true'
         run: |
           rustup component add clippy rustfmt
           scripts/check.sh quality
@@ -65,6 +146,7 @@ jobs:
 
   formal:
     needs: verify
+    if: needs.verify.outputs.formal_reused != 'true'
     uses: ./.github/workflows/formal-verification.yml
     with:
       revision: ${{ needs.verify.outputs.sha }}
@@ -247,8 +329,18 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: needs.verify.outputs.release_tag != ''
-    needs: [verify, formal, build, packaged-network, build-probe-macos, build-ops]
+    needs: [verify, test, formal, build, packaged-network, build-probe-macos, build-ops]
+    if: >-
+      !cancelled() &&
+      needs.verify.outputs.release_tag != '' &&
+      needs.verify.result == 'success' &&
+      needs.test.result == 'success' &&
+      (needs.formal.result == 'success' ||
+       (needs.formal.result == 'skipped' && needs.verify.outputs.formal_reused == 'true')) &&
+      needs.build.result == 'success' &&
+      needs.packaged-network.result == 'success' &&
+      needs.build-probe-macos.result == 'success' &&
+      needs.build-ops.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -272,8 +364,12 @@ jobs:
           merge-multiple: true
 
       - name: Verify downloaded checksums
+        env:
+          BUILT_SHA: ${{ needs.verify.outputs.sha }}
         run: |
           cd dist
+          test -f "masque-verification-$BUILT_SHA.tar.gz"
+          test -f "masque-verification-$BUILT_SHA.tar.gz.sha256"
           sha256sum --check ./*.sha256
 
       - name: Create GitHub Release

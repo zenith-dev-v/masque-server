@@ -197,10 +197,8 @@ jobs:
 
   release-build:
     name: Linux ${{ matrix.arch }} release build
-    # Packaging is deliberately omitted from ordinary PR commits. It runs once
-    # after merge and can still be exercised together with every other job via
-    # workflow_dispatch.
-    if: github.event_name != 'pull_request'
+    # Tagged releases build and test the archives in release.yml.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     env:
       CARGO_BUILD_JOBS: "2"
