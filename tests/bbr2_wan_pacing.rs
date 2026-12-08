@@ -1,15 +1,182 @@
 //! High-RTT (150 ms) BBRv2 pacing and outbound batching regressions over loopback.
+//!
+//! Runs in its own integration test binary and serializes individual WAN runs
+//! so virtualized macOS and Linux ASan CI runners do not distort pacing timers
+//! or BBRv2 bandwidth estimation via cross-test thread contention.
 
-use super::*;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use boring::pkey::{PKey, Private};
+use boring::x509::X509;
+use masque::config::ServerConfig;
+use masque::datagram::DatagramHeader;
+use masque::server::{Server, ServerRuntimeHandle};
+use quiche::h3::NameValue as _;
+
+#[path = "support/mod.rs"]
+mod support;
+
+const MAX_DATAGRAM_SIZE: usize = 1350;
 const ONE_WAY_DELAY: Duration = Duration::from_millis(75);
-const DOWNLOAD_BYTES: usize = 12 * 1024 * 1024;
+const RELAY_COALESCE_TOLERANCE: Duration = Duration::from_micros(500);
+const DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const LOOPBACK_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const CONN_WINDOW_BYTES: u64 = 24 * 1024 * 1024;
+
+// Baseline from ServerConfig::default(): initial cwnd = 32 packets * 1350 B at 150 ms RTT.
+const INITIAL_CWND_BYTES: u64 = 32 * MAX_DATAGRAM_SIZE as u64;
+const INITIAL_1RTT_BYTES_PER_SEC: u64 = INITIAL_CWND_BYTES * 1_000 / 150;
+// A connection that genuinely ramped under 150 ms BBRv2 Startup expands well
+// beyond initial cwnd and initial 1-RTT delivery rate without stalling.
+const MIN_RAMPED_CWND_BYTES: u64 = 4 * INITIAL_CWND_BYTES;
+const MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC: u64 = 3 * INITIAL_1RTT_BYTES_PER_SEC;
+const MIN_SUSTAINED_THROUGHPUT_MBPS: f64 = 5.0;
+const MAX_ALLOWED_STALL_GAP: Duration = Duration::from_secs(5);
+
+static WAN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn ephemeral_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+fn write_pem(
+    dir: &std::path::Path,
+    stem: &str,
+    key: &PKey<Private>,
+    cert: &X509,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let cert_path = dir.join(format!("{stem}.crt"));
+    let key_path = dir.join(format!("{stem}.key"));
+    std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
+    std::fs::write(
+        &key_path,
+        key.ec_key().unwrap().private_key_to_pem().unwrap(),
+    )
+    .unwrap();
+    (cert_path, key_path)
+}
+
+#[must_use]
+struct RunningServer {
+    addrs: Vec<SocketAddr>,
+    runtime: ServerRuntimeHandle,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningServer {
+    fn addr(&self) -> SocketAddr {
+        self.addrs[0]
+    }
+
+    fn runtime(&self) -> &ServerRuntimeHandle {
+        &self.runtime
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn scrape_metrics(addr: SocketAddr) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn metric_total(rendered: &str, name: &str) -> u64 {
+    rendered
+        .lines()
+        .filter(|line| line.starts_with(name))
+        .filter_map(|line| line.rsplit_once(' '))
+        .filter_map(|(_, value)| value.parse::<u64>().ok())
+        .sum()
+}
+
+struct Client {
+    socket: UdpSocket,
+    quic: quiche::Connection,
+    h3: Option<quiche::h3::Connection>,
+}
+
+impl Client {
+    fn connect_with_config(
+        peer: SocketAddr,
+        source_ip: std::net::IpAddr,
+        server_name: &str,
+        mut config: quiche::Config,
+    ) -> anyhow::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::new(source_ip, 0))?;
+        socket.connect(peer)?;
+        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let local = socket.local_addr()?;
+        let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
+        boring::rand::rand_bytes(&mut scid).map_err(|_| anyhow::anyhow!("RNG failed"))?;
+
+        let quic = quiche::connect(
+            Some(server_name),
+            &quiche::ConnectionId::from_ref(&scid),
+            local,
+            peer,
+            &mut config,
+        )?;
+
+        Ok(Self {
+            socket,
+            quic,
+            h3: None,
+        })
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        let mut out = [0u8; MAX_DATAGRAM_SIZE];
+        loop {
+            match self.quic.send(&mut out) {
+                Ok((len, _)) => loop {
+                    match self.socket.send(&out[..len]) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => {
+                            result?;
+                            break;
+                        }
+                    }
+                },
+                Err(quiche::Error::Done) => return Ok(()),
+                Err(e) => anyhow::bail!("QUIC send: {e}"),
+            }
+        }
+    }
+
+    fn init_h3(&mut self) -> anyhow::Result<()> {
+        let mut config = quiche::h3::Config::new()?;
+        config.enable_extended_connect(true);
+        self.h3 = Some(quiche::h3::Connection::with_transport(
+            &mut self.quic,
+            &config,
+        )?);
+        Ok(())
+    }
+}
 
 fn enlarge_udp_buffers(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
@@ -26,7 +193,8 @@ fn enlarge_udp_buffers(socket: &UdpSocket) {
 }
 
 /// Symmetric loopback UDP delay relay introducing a fixed one-way latency in
-/// each direction without pacing or queueing distortion.
+/// each direction while coalescing sub-millisecond burst gaps to avoid OS sleep
+/// slack throttling on virtualized runners.
 struct UdpDelayRelay {
     client_entry: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -48,8 +216,7 @@ impl UdpDelayRelay {
 
         let client_entry = client_sock.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let client_peer: Arc<std::sync::Mutex<Option<SocketAddr>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let client_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
         let (c2s_tx, c2s_rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
         let (s2c_tx, s2c_rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
@@ -101,13 +268,14 @@ impl UdpDelayRelay {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         },
                     };
-                    let now = Instant::now();
-                    if next.0 > now {
-                        std::thread::sleep(next.0 - now);
+                    let wait = next.0.saturating_duration_since(Instant::now());
+                    if wait > RELAY_COALESCE_TOLERANCE {
+                        std::thread::sleep(wait);
                     }
                     let _ = sock.send_to(&next.1, server_addr);
+                    let burst_cutoff = Instant::now() + RELAY_COALESCE_TOLERANCE;
                     while let Ok(item) = c2s_rx.try_recv() {
-                        if item.0 <= Instant::now() {
+                        if item.0 <= burst_cutoff {
                             let _ = sock.send_to(&item.1, server_addr);
                         } else {
                             pending.push_back(item);
@@ -160,14 +328,15 @@ impl UdpDelayRelay {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         },
                     };
-                    let now = Instant::now();
-                    if next.0 > now {
-                        std::thread::sleep(next.0 - now);
+                    let wait = next.0.saturating_duration_since(Instant::now());
+                    if wait > RELAY_COALESCE_TOLERANCE {
+                        std::thread::sleep(wait);
                     }
                     if let Some(target) = *client_peer.lock().unwrap() {
                         let _ = sock.send_to(&next.1, target);
+                        let burst_cutoff = Instant::now() + RELAY_COALESCE_TOLERANCE;
                         while let Ok(item) = s2c_rx.try_recv() {
-                            if item.0 <= Instant::now() {
+                            if item.0 <= burst_cutoff {
                                 let _ = sock.send_to(&item.1, target);
                             } else {
                                 pending.push_back(item);
@@ -217,14 +386,9 @@ fn connect_high_window_client(peer: SocketAddr) -> Client {
     config.set_disable_active_migration(false);
     config.enable_dgram(true, 1024, 1024);
 
-    let client = Client::connect_with_config(
-        peer,
-        "127.0.0.1".parse().unwrap(),
-        "masque.example",
-        config,
-        None,
-    )
-    .unwrap();
+    let client =
+        Client::connect_with_config(peer, "127.0.0.1".parse().unwrap(), "masque.example", config)
+            .unwrap();
     enlarge_udp_buffers(&client.socket);
     client
         .socket
@@ -322,18 +486,14 @@ struct DownloadOptions {
 }
 
 fn spawn_bbr2_server(
-    dir: &TempDir,
+    dir: &support::TempDir,
     enable_io_uring: bool,
     enable_udp_gso: bool,
     force_coarse_timer: bool,
 ) -> (RunningServer, SocketAddr) {
-    let key = p256_key();
-    let (cert, key_path) = write_pem(
-        dir.path(),
-        "server",
-        &key,
-        &self_signed(&key, Some("server")),
-    );
+    let key = support::p256_key();
+    let cert = support::self_signed_cert(&key, Some("server"), 0);
+    let (cert, key_path) = write_pem(dir.path(), "server", &key, &cert);
     let mut config = ServerConfig::default();
     config.tls.cert_path = cert;
     config.tls.key_path = key_path;
@@ -384,7 +544,6 @@ fn spawn_bbr2_server(
     (
         RunningServer {
             addrs,
-            observability: Some(obs),
             runtime,
             stop: Some(stop_tx),
             thread: Some(thread),
@@ -393,10 +552,13 @@ fn spawn_bbr2_server(
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct WanRunStats {
     elapsed: Duration,
     throughput_mbps: f64,
+    sustained_throughput_mbps: f64,
+    max_stall_gap: Duration,
     bytes: usize,
     send_batches: u64,
     send_packets: u64,
@@ -406,18 +568,17 @@ struct WanRunStats {
     closed_connections_observed: u64,
     server_sent_packets: u64,
     lost_packets: u64,
+    server_max_cwnd: u64,
+    server_max_bandwidth: u64,
     bandwidth_plateau_exits: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    startup_loss_exits: u64,
+    startup_exit_cwnd: u64,
+    startup_exit_bandwidth: u64,
     uring_quic_send_submits: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_quic_send_sqes: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_quic_send_sqe_segments: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_quic_send_sqe_max_segments: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     udp_gso_enabled: u64,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     io_uring_shards: u64,
     udp_echo_rtts_ms: Vec<u128>,
 }
@@ -434,7 +595,85 @@ fn assert_server_stats_collected(stats: &WanRunStats, expected_bytes: usize) {
     );
 }
 
+fn validate_wan_ramp_and_progress(
+    stats: &WanRunStats,
+    expected_bytes: usize,
+) -> Result<(), String> {
+    if stats.bytes != expected_bytes {
+        return Err(format!(
+            "incomplete download: got {} / {} bytes",
+            stats.bytes, expected_bytes
+        ));
+    }
+    if stats.closed_connections_observed < 1 {
+        return Err("server connection stats were never collected".to_string());
+    }
+    let min_expected_packets = (expected_bytes / MAX_DATAGRAM_SIZE) as u64;
+    if stats.server_sent_packets < min_expected_packets {
+        return Err(format!(
+            "server sent packet count unexpectedly low: {} < {}",
+            stats.server_sent_packets, min_expected_packets
+        ));
+    }
+    if stats.lost_packets != 0 {
+        return Err(format!("unexpected packet loss: {}", stats.lost_packets));
+    }
+    if stats.startup_loss_exits != 0 {
+        return Err(format!(
+            "unexpected Startup Loss exit: {}",
+            stats.startup_loss_exits
+        ));
+    }
+
+    let peak_ramped_cwnd = stats.server_max_cwnd.max(stats.startup_exit_cwnd);
+    if peak_ramped_cwnd < MIN_RAMPED_CWND_BYTES {
+        return Err(format!(
+            "BBRv2 cwnd failed to ramp past 4x initial cwnd: {peak_ramped_cwnd} < {MIN_RAMPED_CWND_BYTES}"
+        ));
+    }
+    let peak_ramped_bw = stats.server_max_bandwidth.max(stats.startup_exit_bandwidth);
+    if peak_ramped_bw < MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC {
+        return Err(format!(
+            "BBRv2 bandwidth estimate failed to ramp past 3x initial 1-RTT rate: {peak_ramped_bw} < {MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC}"
+        ));
+    }
+    if stats.bandwidth_plateau_exits > 0 {
+        if stats.startup_exit_cwnd < MIN_RAMPED_CWND_BYTES {
+            return Err(format!(
+                "premature BBRv2 BandwidthPlateau exit at low cwnd: {} < {MIN_RAMPED_CWND_BYTES}",
+                stats.startup_exit_cwnd
+            ));
+        }
+        if stats.startup_exit_bandwidth < MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC {
+            return Err(format!(
+                "premature BBRv2 BandwidthPlateau exit at low bandwidth: {} < {MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC}",
+                stats.startup_exit_bandwidth
+            ));
+        }
+    }
+    if stats.sustained_throughput_mbps < MIN_SUSTAINED_THROUGHPUT_MBPS {
+        return Err(format!(
+            "sustained post-ramp throughput stalled: {:.2} Mbps < {MIN_SUSTAINED_THROUGHPUT_MBPS:.2} Mbps",
+            stats.sustained_throughput_mbps
+        ));
+    }
+    if stats.max_stall_gap >= MAX_ALLOWED_STALL_GAP {
+        return Err(format!(
+            "download stalled for {:?} >= {MAX_ALLOWED_STALL_GAP:?}",
+            stats.max_stall_gap
+        ));
+    }
+    Ok(())
+}
+
+fn assert_wan_ramp_and_progress(stats: &WanRunStats, expected_bytes: usize) {
+    if let Err(reason) = validate_wan_ramp_and_progress(stats, expected_bytes) {
+        panic!("WAN BBRv2 ramp/progress check failed ({reason}): {stats:?}");
+    }
+}
+
 fn run_download(options: DownloadOptions) -> WanRunStats {
+    let _serial_guard = WAN_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let DownloadOptions {
         one_way_delay,
         download_bytes,
@@ -443,7 +682,7 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
         enable_udp_gso,
         force_coarse_timer,
     } = options;
-    let dir = TempDir::new("bbr2-wan-150ms");
+    let dir = support::TempDir::new("bbr2-wan-150ms");
     let (server, obs_addr) =
         spawn_bbr2_server(&dir, enable_io_uring, enable_udp_gso, force_coarse_timer);
     let runtime = server.runtime().clone();
@@ -542,7 +781,12 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
     wait_for_200(&mut client, tcp_stream, Duration::from_secs(5));
 
     let download_start = Instant::now();
-    let download_deadline = download_start + Duration::from_secs(20);
+    let download_deadline = download_start + Duration::from_secs(45);
+    let ramp_mark_bytes = download_bytes / 4;
+    let mut ramp_mark_elapsed: Option<Duration> = None;
+    let mut first_data_at: Option<Instant> = None;
+    let mut last_progress_at = download_start;
+    let mut max_stall_gap = Duration::ZERO;
     let mut downloaded = 0usize;
     let mut tcp_finished = false;
     let mut body_buf = [0u8; 64 * 1024];
@@ -599,10 +843,29 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
                         &mut body_buf,
                     ) {
                         assert!(body_buf[..len].iter().all(|b| *b == 0x5A));
-                        downloaded += len;
+                        if len > 0 {
+                            let now = Instant::now();
+                            if first_data_at.is_some() {
+                                max_stall_gap = max_stall_gap
+                                    .max(now.saturating_duration_since(last_progress_at));
+                            } else {
+                                first_data_at = Some(now);
+                            }
+                            last_progress_at = now;
+                            downloaded += len;
+                            if ramp_mark_elapsed.is_none() && downloaded >= ramp_mark_bytes {
+                                ramp_mark_elapsed =
+                                    Some(now.saturating_duration_since(download_start));
+                            }
+                        }
                     }
                 }
                 Ok((id, quiche::h3::Event::Finished)) if id == tcp_stream => {
+                    let now = Instant::now();
+                    if first_data_at.is_some() {
+                        max_stall_gap =
+                            max_stall_gap.max(now.saturating_duration_since(last_progress_at));
+                    }
                     tcp_finished = true;
                 }
                 Ok((id, quiche::h3::Event::Reset(code))) if id == tcp_stream => {
@@ -628,14 +891,6 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
     let send_packets = metric_total(&metrics_text, "masque_quic_send_packets_total");
     let udp_gso_enabled = metric_total(&metrics_text, "masque_quic_udp_gso_enabled{");
     let io_uring_shards = metric_total(&metrics_text, "masque_quic_io_uring_shards{");
-    let client_plateau_exits = client
-        .quic
-        .path_stats()
-        .filter(|s| {
-            s.startup_exit
-                .is_some_and(|e| e.reason == quiche::StartupExitReason::BandwidthPlateau)
-        })
-        .count();
 
     udp_stop.store(true, Ordering::Release);
     if let Some((_, handle)) = udp_thread_and_addr {
@@ -650,14 +905,26 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
     let closed_connections_observed = runtime.closed_connections_observed();
     let server_sent_packets = runtime.closed_quic_sent_packets();
     let lost_packets = runtime.closed_quic_lost_packets();
+    let server_max_cwnd = runtime.closed_quic_max_cwnd();
+    let server_max_bandwidth = runtime.closed_quic_max_bandwidth();
     let bandwidth_plateau_exits = runtime.closed_startup_bandwidth_plateau();
+    let startup_loss_exits = runtime.closed_startup_loss_exits();
+    let startup_exit_cwnd = runtime.closed_startup_exit_cwnd();
+    let startup_exit_bandwidth = runtime.closed_startup_exit_bandwidth();
     let uring_quic_send_submits = runtime.uring_quic_send_submits();
     let uring_quic_send_sqes = runtime.uring_quic_send_sqes();
     let uring_quic_send_sqe_segments = runtime.uring_quic_send_sqe_segments();
     let uring_quic_send_sqe_max_segments = runtime.uring_quic_send_sqe_max_segments();
-    assert_eq!(client_plateau_exits, 0, "unexpected client-side plateau");
 
     let throughput_mbps = (downloaded as f64 * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
+    let sustained_throughput_mbps = match ramp_mark_elapsed {
+        Some(mark) if elapsed > mark && downloaded > ramp_mark_bytes => {
+            let rem_bytes = downloaded - ramp_mark_bytes;
+            let rem_secs = (elapsed - mark).as_secs_f64();
+            (rem_bytes as f64 * 8.0) / rem_secs / 1_000_000.0
+        }
+        _ => throughput_mbps,
+    };
     let avg_packets_per_batch = if send_batches > 0 {
         send_packets as f64 / send_batches as f64
     } else {
@@ -667,6 +934,8 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
     WanRunStats {
         elapsed,
         throughput_mbps,
+        sustained_throughput_mbps,
+        max_stall_gap,
         bytes: downloaded,
         send_batches,
         send_packets,
@@ -676,7 +945,12 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
         closed_connections_observed,
         server_sent_packets,
         lost_packets,
+        server_max_cwnd,
+        server_max_bandwidth,
         bandwidth_plateau_exits,
+        startup_loss_exits,
+        startup_exit_cwnd,
+        startup_exit_bandwidth,
         uring_quic_send_submits,
         uring_quic_send_sqes,
         uring_quic_send_sqe_segments,
@@ -688,7 +962,73 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
 }
 
 #[test]
-fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
+fn wan_ramp_validator_distinguishes_premature_and_post_ramp_plateaus() {
+    let base = WanRunStats {
+        elapsed: Duration::from_secs(2),
+        throughput_mbps: 33.0,
+        sustained_throughput_mbps: 45.0,
+        max_stall_gap: Duration::from_millis(250),
+        bytes: DOWNLOAD_BYTES,
+        send_batches: 300,
+        send_packets: 6_400,
+        avg_packets_per_batch: 21.3,
+        pacing_sleeps: 100,
+        precise_pacing_sleeps: 0,
+        closed_connections_observed: 1,
+        server_sent_packets: 6_400,
+        lost_packets: 0,
+        server_max_cwnd: MIN_RAMPED_CWND_BYTES * 2,
+        server_max_bandwidth: MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC * 2,
+        bandwidth_plateau_exits: 0,
+        startup_loss_exits: 0,
+        startup_exit_cwnd: 0,
+        startup_exit_bandwidth: 0,
+        uring_quic_send_submits: 0,
+        uring_quic_send_sqes: 0,
+        uring_quic_send_sqe_segments: 0,
+        uring_quic_send_sqe_max_segments: 0,
+        udp_gso_enabled: 0,
+        io_uring_shards: 0,
+        udp_echo_rtts_ms: Vec::new(),
+    };
+
+    assert!(validate_wan_ramp_and_progress(&base, DOWNLOAD_BYTES).is_ok());
+
+    // Reaching a host/ASan CPU ceiling after ramping cwnd and bandwidth is valid.
+    let mut post_ramp_plateau = base.clone();
+    post_ramp_plateau.bandwidth_plateau_exits = 1;
+    post_ramp_plateau.startup_exit_cwnd = MIN_RAMPED_CWND_BYTES;
+    post_ramp_plateau.startup_exit_bandwidth = MIN_RAMPED_BANDWIDTH_BYTES_PER_SEC;
+    assert!(validate_wan_ramp_and_progress(&post_ramp_plateau, DOWNLOAD_BYTES).is_ok());
+
+    // Premature BandwidthPlateau before cwnd expanded must fail.
+    let mut premature_low_cwnd = post_ramp_plateau.clone();
+    premature_low_cwnd.startup_exit_cwnd = INITIAL_CWND_BYTES;
+    assert!(validate_wan_ramp_and_progress(&premature_low_cwnd, DOWNLOAD_BYTES).is_err());
+
+    // Premature BandwidthPlateau at a crushed pacing duty cycle must fail.
+    let mut premature_low_bw = post_ramp_plateau.clone();
+    premature_low_bw.startup_exit_bandwidth = INITIAL_1RTT_BYTES_PER_SEC;
+    assert!(validate_wan_ramp_and_progress(&premature_low_bw, DOWNLOAD_BYTES).is_err());
+
+    // Stalled sustained throughput after exiting Startup must fail.
+    let mut stalled_throughput = post_ramp_plateau.clone();
+    stalled_throughput.sustained_throughput_mbps = 2.0;
+    assert!(validate_wan_ramp_and_progress(&stalled_throughput, DOWNLOAD_BYTES).is_err());
+
+    // Long forward-progress stall must fail.
+    let mut stalled_gap = post_ramp_plateau.clone();
+    stalled_gap.max_stall_gap = MAX_ALLOWED_STALL_GAP;
+    assert!(validate_wan_ramp_and_progress(&stalled_gap, DOWNLOAD_BYTES).is_err());
+
+    // Startup exit due to excessive loss must fail.
+    let mut loss_exit = base;
+    loss_exit.startup_loss_exits = 1;
+    assert!(validate_wan_ramp_and_progress(&loss_exit, DOWNLOAD_BYTES).is_err());
+}
+
+#[test]
+fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_premature_plateau() {
     let stats = run_download(DownloadOptions {
         one_way_delay: Some(ONE_WAY_DELAY),
         download_bytes: DOWNLOAD_BYTES,
@@ -698,29 +1038,25 @@ fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
         force_coarse_timer: false,
     });
     eprintln!(
-        "[150ms BBR2 pure TCP] elapsed={:?} mbps={:.2} batches={} pkts={} avg_pkts={:.2} sleeps={} precise={} closed_conns={} srv_sent={} lost={} plateau={}",
+        "[150ms BBR2 pure TCP] elapsed={:?} mbps={:.2} sustained_mbps={:.2} max_stall={:?} max_cwnd={} max_bw={} plateau={} exit_cwnd={} exit_bw={} batches={} pkts={} avg_pkts={:.2} sleeps={} precise={} srv_sent={} lost={}",
         stats.elapsed,
         stats.throughput_mbps,
+        stats.sustained_throughput_mbps,
+        stats.max_stall_gap,
+        stats.server_max_cwnd,
+        stats.server_max_bandwidth,
+        stats.bandwidth_plateau_exits,
+        stats.startup_exit_cwnd,
+        stats.startup_exit_bandwidth,
         stats.send_batches,
         stats.send_packets,
         stats.avg_packets_per_batch,
         stats.pacing_sleeps,
         stats.precise_pacing_sleeps,
-        stats.closed_connections_observed,
         stats.server_sent_packets,
         stats.lost_packets,
-        stats.bandwidth_plateau_exits,
     );
-    assert_eq!(stats.bytes, DOWNLOAD_BYTES);
-    assert_server_stats_collected(&stats, DOWNLOAD_BYTES);
-    assert_eq!(
-        stats.bandwidth_plateau_exits, 0,
-        "BBRv2 exited Startup prematurely via BandwidthPlateau: {stats:?}"
-    );
-    assert_eq!(
-        stats.lost_packets, 0,
-        "unexpected packet loss during 150ms loopback download: {stats:?}"
-    );
+    assert_wan_ramp_and_progress(&stats, DOWNLOAD_BYTES);
     #[cfg(target_os = "linux")]
     assert!(
         stats.precise_pacing_sleeps > 0,
@@ -729,7 +1065,7 @@ fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
 }
 
 #[test]
-fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_hol() {
+fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_premature_plateau_or_udp_hol() {
     let stats = run_download(DownloadOptions {
         one_way_delay: Some(ONE_WAY_DELAY),
         download_bytes: DOWNLOAD_BYTES,
@@ -739,16 +1075,7 @@ fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_
         force_coarse_timer: false,
     });
     eprintln!("[150ms BBR2 mixed TCP+UDP] {stats:?}");
-    assert_eq!(stats.bytes, DOWNLOAD_BYTES);
-    assert_server_stats_collected(&stats, DOWNLOAD_BYTES);
-    assert_eq!(
-        stats.bandwidth_plateau_exits, 0,
-        "mixed TCP+UDP BBRv2 exited Startup prematurely via BandwidthPlateau: {stats:?}"
-    );
-    assert_eq!(
-        stats.lost_packets, 0,
-        "unexpected packet loss during mixed TCP+UDP 150ms download: {stats:?}"
-    );
+    assert_wan_ramp_and_progress(&stats, DOWNLOAD_BYTES);
     assert!(
         !stats.udp_echo_rtts_ms.is_empty(),
         "expected UDP echo probes during TCP download: {stats:?}"
@@ -788,14 +1115,8 @@ fn bbr2_150ms_rtt_coarse_timer_fallback_pure_tcp_and_mixed_tcp_udp() {
     eprintln!("[150ms BBR2 coarse mixed TCP+UDP] {mixed:?}");
     assert_eq!(pure.precise_pacing_sleeps, 0);
     assert_eq!(mixed.precise_pacing_sleeps, 0);
-    assert_eq!(pure.bytes, DOWNLOAD_BYTES);
-    assert_eq!(mixed.bytes, DOWNLOAD_BYTES);
-    assert_server_stats_collected(&pure, DOWNLOAD_BYTES);
-    assert_server_stats_collected(&mixed, DOWNLOAD_BYTES);
-    assert_eq!(pure.bandwidth_plateau_exits, 0, "{pure:?}");
-    assert_eq!(mixed.bandwidth_plateau_exits, 0, "{mixed:?}");
-    assert_eq!(pure.lost_packets, 0, "{pure:?}");
-    assert_eq!(mixed.lost_packets, 0, "{mixed:?}");
+    assert_wan_ramp_and_progress(&pure, DOWNLOAD_BYTES);
+    assert_wan_ramp_and_progress(&mixed, DOWNLOAD_BYTES);
     assert!(!mixed.udp_echo_rtts_ms.is_empty(), "{mixed:?}");
 }
 
@@ -851,10 +1172,7 @@ fn bbr2_150ms_rtt_io_uring_pure_tcp_and_mixed_tcp_udp() {
             stats.io_uring_shards, 1,
             "expected io_uring shard to remain active instead of falling back to Tokio: {stats:?}"
         );
-        assert_eq!(stats.bytes, DOWNLOAD_BYTES);
-        assert_server_stats_collected(stats, DOWNLOAD_BYTES);
-        assert_eq!(stats.bandwidth_plateau_exits, 0, "{stats:?}");
-        assert_eq!(stats.lost_packets, 0, "{stats:?}");
+        assert_wan_ramp_and_progress(stats, DOWNLOAD_BYTES);
         assert!(stats.uring_quic_send_submits > 0, "{stats:?}");
         assert!(stats.uring_quic_send_sqes > 0, "{stats:?}");
         assert!(

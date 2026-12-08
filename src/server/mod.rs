@@ -551,7 +551,12 @@ impl Server {
             closed_connections_observed: AtomicU64::new(0),
             closed_quic_sent_packets: AtomicU64::new(0),
             closed_quic_lost_packets: AtomicU64::new(0),
+            closed_quic_max_cwnd: AtomicU64::new(0),
+            closed_quic_max_bandwidth: AtomicU64::new(0),
             closed_startup_bandwidth_plateau: AtomicU64::new(0),
+            closed_startup_loss_exits: AtomicU64::new(0),
+            closed_startup_exit_cwnd: AtomicU64::new(0),
+            closed_startup_exit_bandwidth: AtomicU64::new(0),
             uring_quic_send_submits: AtomicU64::new(0),
             uring_quic_send_sqes: AtomicU64::new(0),
             uring_quic_send_sqe_segments: AtomicU64::new(0),
@@ -1221,7 +1226,12 @@ struct Shared {
     closed_connections_observed: AtomicU64,
     closed_quic_sent_packets: AtomicU64,
     closed_quic_lost_packets: AtomicU64,
+    closed_quic_max_cwnd: AtomicU64,
+    closed_quic_max_bandwidth: AtomicU64,
     closed_startup_bandwidth_plateau: AtomicU64,
+    closed_startup_loss_exits: AtomicU64,
+    closed_startup_exit_cwnd: AtomicU64,
+    closed_startup_exit_bandwidth: AtomicU64,
     uring_quic_send_submits: AtomicU64,
     uring_quic_send_sqes: AtomicU64,
     uring_quic_send_sqe_segments: AtomicU64,
@@ -1348,11 +1358,30 @@ impl Shared {
                 .fetch_add(stats.sent as u64, Ordering::Relaxed);
             self.closed_quic_lost_packets
                 .fetch_add(stats.lost as u64, Ordering::Relaxed);
-            if let Some(exit) = stats.startup_exit
-                && exit.reason == quiche::StartupExitReason::BandwidthPlateau
-            {
-                self.closed_startup_bandwidth_plateau
-                    .fetch_add(1, Ordering::Relaxed);
+            self.closed_quic_max_cwnd
+                .fetch_max(stats.cwnd as u64, Ordering::Relaxed);
+            if let Some(bw) = stats.max_bandwidth {
+                self.closed_quic_max_bandwidth
+                    .fetch_max(bw, Ordering::Relaxed);
+            }
+            if let Some(exit) = stats.startup_exit {
+                match exit.reason {
+                    quiche::StartupExitReason::BandwidthPlateau => {
+                        self.closed_startup_bandwidth_plateau
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.closed_startup_exit_cwnd
+                            .fetch_max(exit.cwnd as u64, Ordering::Relaxed);
+                        if let Some(bw) = exit.bandwidth {
+                            self.closed_startup_exit_bandwidth
+                                .fetch_max(bw, Ordering::Relaxed);
+                        }
+                    }
+                    quiche::StartupExitReason::Loss => {
+                        self.closed_startup_loss_exits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
             }
         }
         self.closed_connections_observed
@@ -1414,9 +1443,35 @@ impl ServerRuntimeHandle {
         self.shared.closed_quic_lost_packets.load(Ordering::Acquire)
     }
 
+    pub fn closed_quic_max_cwnd(&self) -> u64 {
+        self.shared.closed_quic_max_cwnd.load(Ordering::Acquire)
+    }
+
+    pub fn closed_quic_max_bandwidth(&self) -> u64 {
+        self.shared
+            .closed_quic_max_bandwidth
+            .load(Ordering::Acquire)
+    }
+
     pub fn closed_startup_bandwidth_plateau(&self) -> u64 {
         self.shared
             .closed_startup_bandwidth_plateau
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_loss_exits(&self) -> u64 {
+        self.shared
+            .closed_startup_loss_exits
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_exit_cwnd(&self) -> u64 {
+        self.shared.closed_startup_exit_cwnd.load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_exit_bandwidth(&self) -> u64 {
+        self.shared
+            .closed_startup_exit_bandwidth
             .load(Ordering::Acquire)
     }
 
