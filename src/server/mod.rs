@@ -548,6 +548,7 @@ impl Server {
             started_shards: AtomicUsize::new(0),
             pacing_sleeps: AtomicU64::new(0),
             precise_pacing_sleeps: AtomicU64::new(0),
+            closed_connections_observed: AtomicU64::new(0),
             closed_quic_sent_packets: AtomicU64::new(0),
             closed_quic_lost_packets: AtomicU64::new(0),
             closed_startup_bandwidth_plateau: AtomicU64::new(0),
@@ -754,6 +755,14 @@ impl Server {
         for shard in &mut self.shards {
             shard.force_coarse_timer = true;
         }
+    }
+
+    /// Report whether the host Linux kernel supports the required `io_uring`
+    /// opcodes for QUIC shards.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn io_uring_supported_for_test() -> bool {
+        crate::net::quic_uring::is_supported()
     }
 
     /// Run every shard until they all stop.
@@ -1206,6 +1215,7 @@ struct Shared {
     started_shards: AtomicUsize,
     pacing_sleeps: AtomicU64,
     precise_pacing_sleeps: AtomicU64,
+    closed_connections_observed: AtomicU64,
     closed_quic_sent_packets: AtomicU64,
     closed_quic_lost_packets: AtomicU64,
     closed_startup_bandwidth_plateau: AtomicU64,
@@ -1325,6 +1335,8 @@ impl Shared {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.closed_connections_observed
+            .fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1368,18 +1380,24 @@ impl ServerRuntimeHandle {
         self.shared.precise_pacing_sleeps.load(Ordering::Relaxed)
     }
 
+    pub fn closed_connections_observed(&self) -> u64 {
+        self.shared
+            .closed_connections_observed
+            .load(Ordering::Acquire)
+    }
+
     pub fn closed_quic_sent_packets(&self) -> u64 {
-        self.shared.closed_quic_sent_packets.load(Ordering::Relaxed)
+        self.shared.closed_quic_sent_packets.load(Ordering::Acquire)
     }
 
     pub fn closed_quic_lost_packets(&self) -> u64 {
-        self.shared.closed_quic_lost_packets.load(Ordering::Relaxed)
+        self.shared.closed_quic_lost_packets.load(Ordering::Acquire)
     }
 
     pub fn closed_startup_bandwidth_plateau(&self) -> u64 {
         self.shared
             .closed_startup_bandwidth_plateau
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
     }
 
     pub fn uring_submits(&self) -> u64 {

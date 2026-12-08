@@ -310,7 +310,11 @@ fn wait_for_200(client: &mut Client, stream_id: u64, timeout: Duration) {
     }
 }
 
-fn spawn_bbr2_tokio_server(dir: &TempDir, force_coarse_timer: bool) -> (RunningServer, SocketAddr) {
+fn spawn_bbr2_server(
+    dir: &TempDir,
+    enable_io_uring: bool,
+    force_coarse_timer: bool,
+) -> (RunningServer, SocketAddr) {
     let key = p256_key();
     let (cert, key_path) = write_pem(
         dir.path(),
@@ -332,7 +336,7 @@ fn spawn_bbr2_tokio_server(dir: &TempDir, force_coarse_timer: bool) -> (RunningS
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
     config.quic.cc_algorithm = "bbr2".into();
-    config.quic.enable_io_uring = false;
+    config.quic.enable_io_uring = enable_io_uring;
     config.quic.udp_recv_buffer_size = 2 * 1024 * 1024;
     config.quic.udp_send_buffer_size = 2 * 1024 * 1024;
     config.observability.listen_addr = Some(ephemeral_addr());
@@ -386,14 +390,36 @@ struct WanRunStats {
     avg_packets_per_batch: f64,
     pacing_sleeps: u64,
     precise_pacing_sleeps: u64,
+    closed_connections_observed: u64,
+    server_sent_packets: u64,
     lost_packets: u64,
     bandwidth_plateau_exits: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_submits: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    io_uring_shards: u64,
     udp_echo_rtts_ms: Vec<u128>,
 }
 
-fn run_150ms_rtt_download(mixed_udp: bool, force_coarse_timer: bool) -> WanRunStats {
+fn assert_server_stats_collected(stats: &WanRunStats) {
+    assert!(
+        stats.closed_connections_observed >= 1,
+        "server connection stats were never collected: {stats:?}"
+    );
+    let min_expected_packets = (DOWNLOAD_BYTES / MAX_DATAGRAM_SIZE) as u64;
+    assert!(
+        stats.server_sent_packets >= min_expected_packets,
+        "server sent packet count unexpectedly low (expected >= {min_expected_packets}): {stats:?}"
+    );
+}
+
+fn run_150ms_rtt_download(
+    mixed_udp: bool,
+    enable_io_uring: bool,
+    force_coarse_timer: bool,
+) -> WanRunStats {
     let dir = TempDir::new("bbr2-wan-150ms");
-    let (server, obs_addr) = spawn_bbr2_tokio_server(&dir, force_coarse_timer);
+    let (server, obs_addr) = spawn_bbr2_server(&dir, enable_io_uring, force_coarse_timer);
     let runtime = server.runtime().clone();
     let relay = UdpDelayRelay::start(server.addr(), ONE_WAY_DELAY);
 
@@ -571,6 +597,7 @@ fn run_150ms_rtt_download(mixed_udp: bool, force_coarse_timer: bool) -> WanRunSt
     let metrics_text = scrape_metrics(obs_addr);
     let send_batches = metric_total(&metrics_text, "masque_quic_send_batches_total");
     let send_packets = metric_total(&metrics_text, "masque_quic_send_packets_total");
+    let io_uring_shards = metric_total(&metrics_text, "masque_quic_io_uring_shards{");
     let client_plateau_exits = client
         .quic
         .path_stats()
@@ -590,8 +617,11 @@ fn run_150ms_rtt_download(mixed_udp: bool, force_coarse_timer: bool) -> WanRunSt
 
     let pacing_sleeps = runtime.pacing_sleeps();
     let precise_pacing_sleeps = runtime.precise_pacing_sleeps();
+    let closed_connections_observed = runtime.closed_connections_observed();
+    let server_sent_packets = runtime.closed_quic_sent_packets();
     let lost_packets = runtime.closed_quic_lost_packets();
     let bandwidth_plateau_exits = runtime.closed_startup_bandwidth_plateau();
+    let uring_submits = runtime.uring_submits();
     assert_eq!(client_plateau_exits, 0, "unexpected client-side plateau");
 
     let throughput_mbps = (downloaded as f64 * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
@@ -610,17 +640,21 @@ fn run_150ms_rtt_download(mixed_udp: bool, force_coarse_timer: bool) -> WanRunSt
         avg_packets_per_batch,
         pacing_sleeps,
         precise_pacing_sleeps,
+        closed_connections_observed,
+        server_sent_packets,
         lost_packets,
         bandwidth_plateau_exits,
+        uring_submits,
+        io_uring_shards,
         udp_echo_rtts_ms,
     }
 }
 
 #[test]
 fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
-    let stats = run_150ms_rtt_download(false, false);
+    let stats = run_150ms_rtt_download(false, false, false);
     eprintln!(
-        "[150ms BBR2 pure TCP] elapsed={:?} mbps={:.2} batches={} pkts={} avg_pkts={:.2} sleeps={} precise={} lost={} plateau={}",
+        "[150ms BBR2 pure TCP] elapsed={:?} mbps={:.2} batches={} pkts={} avg_pkts={:.2} sleeps={} precise={} closed_conns={} srv_sent={} lost={} plateau={}",
         stats.elapsed,
         stats.throughput_mbps,
         stats.send_batches,
@@ -628,10 +662,13 @@ fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
         stats.avg_packets_per_batch,
         stats.pacing_sleeps,
         stats.precise_pacing_sleeps,
+        stats.closed_connections_observed,
+        stats.server_sent_packets,
         stats.lost_packets,
         stats.bandwidth_plateau_exits,
     );
     assert_eq!(stats.bytes, DOWNLOAD_BYTES);
+    assert_server_stats_collected(&stats);
     assert_eq!(
         stats.bandwidth_plateau_exits, 0,
         "BBRv2 exited Startup prematurely via BandwidthPlateau: {stats:?}"
@@ -653,9 +690,10 @@ fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
 
 #[test]
 fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_hol() {
-    let stats = run_150ms_rtt_download(true, false);
+    let stats = run_150ms_rtt_download(true, false, false);
     eprintln!("[150ms BBR2 mixed TCP+UDP] {stats:?}");
     assert_eq!(stats.bytes, DOWNLOAD_BYTES);
+    assert_server_stats_collected(&stats);
     assert_eq!(
         stats.bandwidth_plateau_exits, 0,
         "mixed TCP+UDP BBRv2 exited Startup prematurely via BandwidthPlateau: {stats:?}"
@@ -687,14 +725,16 @@ fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_
 
 #[test]
 fn bbr2_150ms_rtt_coarse_timer_fallback_pure_tcp_and_mixed_tcp_udp() {
-    let pure = run_150ms_rtt_download(false, true);
-    let mixed = run_150ms_rtt_download(true, true);
+    let pure = run_150ms_rtt_download(false, false, true);
+    let mixed = run_150ms_rtt_download(true, false, true);
     eprintln!("[150ms BBR2 coarse pure TCP] {pure:?}");
     eprintln!("[150ms BBR2 coarse mixed TCP+UDP] {mixed:?}");
     assert_eq!(pure.precise_pacing_sleeps, 0);
     assert_eq!(mixed.precise_pacing_sleeps, 0);
     assert_eq!(pure.bytes, DOWNLOAD_BYTES);
     assert_eq!(mixed.bytes, DOWNLOAD_BYTES);
+    assert_server_stats_collected(&pure);
+    assert_server_stats_collected(&mixed);
     assert_eq!(pure.bandwidth_plateau_exits, 0, "{pure:?}");
     assert_eq!(mixed.bandwidth_plateau_exits, 0, "{mixed:?}");
     assert_eq!(pure.lost_packets, 0, "{pure:?}");
@@ -702,4 +742,45 @@ fn bbr2_150ms_rtt_coarse_timer_fallback_pure_tcp_and_mixed_tcp_udp() {
     assert!(pure.avg_packets_per_batch > 10.0, "{pure:?}");
     assert!(mixed.avg_packets_per_batch > 10.0, "{mixed:?}");
     assert!(!mixed.udp_echo_rtts_ms.is_empty(), "{mixed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bbr2_150ms_rtt_io_uring_pure_tcp_and_mixed_tcp_udp() {
+    if !Server::io_uring_supported_for_test() {
+        return;
+    }
+
+    let pure = run_150ms_rtt_download(false, true, false);
+    let mixed = run_150ms_rtt_download(true, true, false);
+    eprintln!("[150ms BBR2 io_uring pure TCP] {pure:?}");
+    eprintln!("[150ms BBR2 io_uring mixed TCP+UDP] {mixed:?}");
+
+    for stats in [&pure, &mixed] {
+        assert_eq!(
+            stats.io_uring_shards, 1,
+            "expected io_uring shard to remain active instead of falling back to Tokio: {stats:?}"
+        );
+        assert_eq!(stats.bytes, DOWNLOAD_BYTES);
+        assert_server_stats_collected(stats);
+        assert_eq!(stats.bandwidth_plateau_exits, 0, "{stats:?}");
+        assert_eq!(stats.lost_packets, 0, "{stats:?}");
+        assert!(stats.uring_submits > 0, "{stats:?}");
+        let packets_per_submit = stats.server_sent_packets as f64 / stats.uring_submits as f64;
+        assert!(
+            packets_per_submit > 3.0,
+            "io_uring outbound batching regressed toward 2-packet send_quantum cutoff (packets_per_submit={packets_per_submit:.2}): {stats:?}"
+        );
+    }
+
+    assert!(
+        !mixed.udp_echo_rtts_ms.is_empty(),
+        "expected UDP echo probes during io_uring mixed TCP+UDP download: {mixed:?}"
+    );
+    for rtt in &mixed.udp_echo_rtts_ms {
+        assert!(
+            *rtt < 1_000,
+            "UDP echo RTT degraded during io_uring mixed TCP+UDP download: {mixed:?}"
+        );
+    }
 }

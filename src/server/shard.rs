@@ -664,7 +664,6 @@ impl Shard {
 
     fn force_release_remaining_connections(&mut self) {
         for client in self.connections.values() {
-            self.shared.record_closed_connection_stats(&client.quic);
             for tunnel in client.streams.values::<IpTunnel>() {
                 self.shared
                     .address_pool
@@ -1189,6 +1188,7 @@ impl Shard {
                 );
                 if uring.pending_sqes() > target_sqes_before {
                     let _ = uring.submit();
+                    self.shared.record_uring_submit();
                 }
                 self.finish_capsule_bodies(&serviced);
                 if let Some(tun) = &self.shared.tun
@@ -1276,6 +1276,7 @@ impl Shard {
                 || next_wakeup <= now
             {
                 let _ = uring.submit();
+                self.shared.record_uring_submit();
                 continue;
             }
 
@@ -1323,6 +1324,7 @@ impl Shard {
             if wake_now {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
+                self.shared.record_uring_submit();
                 continue;
             }
 
@@ -1330,13 +1332,23 @@ impl Shard {
             if wait.is_zero() {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
+                self.shared.record_uring_submit();
                 continue;
             }
 
             if let Err(err) = uring.submit_and_wait(wait) {
                 error!(shard = self.index, %err, "io_uring submit_and_wait error");
             }
+            self.shared.record_uring_submit();
             uring.wake().leave_sleep();
+        }
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        for (_, client) in self.connections.drain() {
+            self.shared.record_closed_connection_stats(&client.quic);
         }
     }
 }
