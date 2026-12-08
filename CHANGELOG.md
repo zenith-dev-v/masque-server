@@ -7,6 +7,18 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.7 - 2026-12-08
+
+### Added
+
+- Support hybrid TLS 1.3 key exchange with `X25519MLKEM768` on HTTP/2 and HTTP/3.
+  Clients that do not support it can still negotiate classical groups.
+
+### Changed
+
+- Update the shared BoringSSL bindings to `boring` 5.6.1. The native Linux
+  verification job retains C++ UBSan checks for the upgraded library.
+
 ## 0.1.6 - 2026-12-08
 
 ### Fixed
