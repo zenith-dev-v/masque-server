@@ -305,6 +305,7 @@ struct Client {
     socket: UdpSocket,
     quic: quiche::Connection,
     h3: Option<quiche::h3::Connection>,
+    retries_received: usize,
 }
 
 impl Client {
@@ -461,6 +462,7 @@ impl Client {
             socket,
             quic,
             h3: None,
+            retries_received: 0,
         })
     }
 
@@ -500,6 +502,12 @@ impl Client {
             Err(e) => return Err(e.into()),
         };
 
+        let mut header_probe = buf[..len].to_vec();
+        if let Ok(hdr) = quiche::Header::from_slice(&mut header_probe, quiche::MAX_CONN_ID_LEN)
+            && hdr.ty == quiche::Type::Retry
+        {
+            self.retries_received += 1;
+        }
         let info = quiche::RecvInfo {
             from: self.socket.peer_addr()?,
             to: self.socket.local_addr()?,
@@ -3232,6 +3240,7 @@ fn client_without_a_certificate_is_refused() {
         socket,
         quic,
         h3: None,
+        retries_received: 0,
     };
     let _ = client.handshake(Duration::from_secs(2));
     assert!(
@@ -3604,16 +3613,63 @@ fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
         used_hrr: bool,
     }
 
-    let fixture = fixture_with_retry("pq-kex", QuicRetryMode::Always);
+    let dir = TempDir::new("pq-kex-retry");
+    let server_key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &server_key,
+        &self_signed(&server_key, Some("masque-server")),
+    );
+    let client_key = p256_key();
+    let (client_cert, client_key_path) = write_pem(
+        dir.path(),
+        "client",
+        &client_key,
+        &self_signed(&client_key, None),
+    );
+    let mut server_cfg = server_config(
+        cert_path,
+        key_path,
+        ephemeral_addr(),
+        vec![ClientEntry {
+            name: "laptop".into(),
+            public_key: public_key_b64(&client_key),
+            ipv4: Some(CLIENT_IPV4.into()),
+            ipv6: Some(CLIENT_IPV6.into()),
+        }],
+    );
+    server_cfg.quic.retry_mode = QuicRetryMode::Always;
+    server_cfg.observability.listen_addr = Some(ephemeral_addr());
+    let server = spawn_server_with_observability(server_cfg);
+    let peer = server.addr();
+    let observability = server.observability().unwrap();
+    let retry_metrics = || -> (u64, u64) {
+        let rendered = scrape_metrics(observability);
+        let sum_result = |result_label: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("masque_quic_retries_total{") && line.contains(result_label)
+                })
+                .filter_map(|line| line.rsplit_once(' '))
+                .filter_map(|(_, value)| value.parse::<u64>().ok())
+                .sum()
+        };
+        (
+            sum_result("result=\"sent\""),
+            sum_result("result=\"invalid\""),
+        )
+    };
+
     let timeout = Duration::from_secs(5);
 
     for (curves, expected_group) in [(None, "X25519MLKEM768"), (Some("X25519"), "X25519")] {
         let negotiated: Arc<Mutex<Option<NegotiatedGroup>>> = Arc::new(Mutex::new(None));
         let mut tls = SslContextBuilder::new(SslMethod::tls()).unwrap();
         tls.set_verify(SslVerifyMode::NONE);
-        tls.set_certificate_chain_file(&fixture.client_cert)
-            .unwrap();
-        tls.set_private_key_file(&fixture.client_key, SslFiletype::PEM)
+        tls.set_certificate_chain_file(&client_cert).unwrap();
+        tls.set_private_key_file(&client_key_path, SslFiletype::PEM)
             .unwrap();
         if let Some(curves) = curves {
             tls.set_curves_list(curves).unwrap();
@@ -3644,8 +3700,9 @@ fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
         config.set_initial_max_stream_data_bidi_local(262_144);
         config.set_initial_max_stream_data_uni(262_144);
 
+        let (retries_sent_before, _) = retry_metrics();
         let mut client = Client::connect_with_config(
-            fixture.peer,
+            peer,
             Ipv4Addr::LOCALHOST.into(),
             "masque.example",
             config,
@@ -3653,6 +3710,17 @@ fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
         )
         .unwrap();
         client.handshake(timeout).unwrap();
+        assert!(
+            client.retries_received >= 1,
+            "expected client to observe a QUIC Retry packet on the wire for {expected_group}"
+        );
+        let (retries_sent_after, retries_invalid_after) = retry_metrics();
+        assert!(
+            retries_sent_after > retries_sent_before,
+            "expected server QUIC Retry counter to increment for {expected_group}: before={retries_sent_before}, after={retries_sent_after}"
+        );
+        assert_eq!(retries_invalid_after, 0);
+
         let outcome = negotiated
             .lock()
             .unwrap()
