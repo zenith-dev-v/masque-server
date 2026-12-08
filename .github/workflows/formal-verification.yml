@@ -191,7 +191,7 @@ jobs:
       CXXFLAGS: -fsanitize=undefined -fno-sanitize-recover=undefined
       CMAKE_EXPORT_COMPILE_COMMANDS: 'ON'
       UBSAN_OPTIONS: halt_on_error=1
-      RUSTFLAGS: -Clinker=clang++ -Clink-arg=-fsanitize=undefined,vptr
+      RUSTFLAGS: -Clinker=clang++ -Clink-arg=-fsanitize=undefined,vptr -Clink-arg=-lstdc++
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
