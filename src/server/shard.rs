@@ -769,7 +769,7 @@ impl Shard {
                         udp_gso,
                     )
                 };
-                let uring = match uring_result {
+                let mut uring = match uring_result {
                     Ok(uring) => uring,
                     Err(error) => {
                         let _ = startup_tx.send(UringStartup::Fallback {
@@ -786,7 +786,13 @@ impl Shard {
                 let _rt_guard = rt.enter();
                 // Keep the raw QUIC fd valid while the ring drains on drop.
                 let outcome =
-                    self.run_uring_loop(uring, &std_socket, &thread_shutdown, &thread_abort);
+                    self.run_uring_loop(&mut uring, &std_socket, &thread_shutdown, &thread_abort);
+                self.shared.record_uring_quic_send_sqe_stats(
+                    uring.quic_send_sqes(),
+                    uring.quic_send_sqe_segments(),
+                    uring.quic_send_sqe_max_segments(),
+                );
+                drop(uring);
                 let _ = done_tx.send(outcome);
             })
             .context("failed to spawn io_uring shard thread")?;
@@ -847,7 +853,7 @@ impl Shard {
     #[cfg(target_os = "linux")]
     fn run_uring_loop(
         &mut self,
-        mut uring: crate::net::quic_uring::ShardUring,
+        uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
         shutdown_flag: &std::sync::atomic::AtomicBool,
         abort_flag: &std::sync::atomic::AtomicBool,
@@ -1119,7 +1125,7 @@ impl Shard {
                     else {
                         break;
                     };
-                    self.handle_udp_setup_result_uring(result, &mut uring);
+                    self.handle_udp_setup_result_uring(result, uring);
                 }
                 for _ in 0..16 {
                     let Some(outcome) = pending
@@ -1176,14 +1182,14 @@ impl Shard {
             if !shutting_down {
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
-                self.retry_udp_connect_responses_uring(&serviced, &mut uring);
+                self.retry_udp_connect_responses_uring(&serviced, uring);
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);
                 let target_sqes_before = uring.pending_sqes();
                 self.relay_client_datagrams_uring(
                     &serviced,
-                    &mut uring,
+                    uring,
                     std_socket,
                     &mut target_stage_buf,
                     &mut tun_send,
@@ -1217,7 +1223,7 @@ impl Shard {
             }
 
             has_unsubmitted_quic_sends |=
-                self.drive_connections_uring(&serviced, &mut out, &mut uring, std_socket);
+                self.drive_connections_uring(&serviced, &mut out, uring, std_socket);
             self.remove_closed_connections(&serviced);
 
             if shutting_down {

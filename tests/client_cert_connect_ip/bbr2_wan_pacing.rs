@@ -311,9 +311,20 @@ fn wait_for_200(client: &mut Client, stream_id: u64, timeout: Duration) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DownloadOptions {
+    one_way_delay: Option<Duration>,
+    download_bytes: usize,
+    mixed_udp: bool,
+    enable_io_uring: bool,
+    enable_udp_gso: bool,
+    force_coarse_timer: bool,
+}
+
 fn spawn_bbr2_server(
     dir: &TempDir,
     enable_io_uring: bool,
+    enable_udp_gso: bool,
     force_coarse_timer: bool,
 ) -> (RunningServer, SocketAddr) {
     let key = p256_key();
@@ -338,6 +349,7 @@ fn spawn_bbr2_server(
     config.udp_proxy.deny_targets.clear();
     config.quic.cc_algorithm = "bbr2".into();
     config.quic.enable_io_uring = enable_io_uring;
+    config.quic.enable_udp_gso = enable_udp_gso;
     config.quic.udp_recv_buffer_size = 2 * 1024 * 1024;
     config.quic.udp_send_buffer_size = 2 * 1024 * 1024;
     config.observability.listen_addr = Some(ephemeral_addr());
@@ -398,6 +410,14 @@ struct WanRunStats {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_quic_send_submits: u64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_quic_send_sqes: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_quic_send_sqe_segments: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_quic_send_sqe_max_segments: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    udp_gso_enabled: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     io_uring_shards: u64,
     udp_echo_rtts_ms: Vec<u128>,
 }
@@ -414,15 +434,18 @@ fn assert_server_stats_collected(stats: &WanRunStats, expected_bytes: usize) {
     );
 }
 
-fn run_download(
-    one_way_delay: Option<Duration>,
-    download_bytes: usize,
-    mixed_udp: bool,
-    enable_io_uring: bool,
-    force_coarse_timer: bool,
-) -> WanRunStats {
+fn run_download(options: DownloadOptions) -> WanRunStats {
+    let DownloadOptions {
+        one_way_delay,
+        download_bytes,
+        mixed_udp,
+        enable_io_uring,
+        enable_udp_gso,
+        force_coarse_timer,
+    } = options;
     let dir = TempDir::new("bbr2-wan-150ms");
-    let (server, obs_addr) = spawn_bbr2_server(&dir, enable_io_uring, force_coarse_timer);
+    let (server, obs_addr) =
+        spawn_bbr2_server(&dir, enable_io_uring, enable_udp_gso, force_coarse_timer);
     let runtime = server.runtime().clone();
     let relay = one_way_delay.map(|delay| UdpDelayRelay::start(server.addr(), delay));
     let target_peer = relay
@@ -603,6 +626,7 @@ fn run_download(
     let metrics_text = scrape_metrics(obs_addr);
     let send_batches = metric_total(&metrics_text, "masque_quic_send_batches_total");
     let send_packets = metric_total(&metrics_text, "masque_quic_send_packets_total");
+    let udp_gso_enabled = metric_total(&metrics_text, "masque_quic_udp_gso_enabled{");
     let io_uring_shards = metric_total(&metrics_text, "masque_quic_io_uring_shards{");
     let client_plateau_exits = client
         .quic
@@ -628,6 +652,9 @@ fn run_download(
     let lost_packets = runtime.closed_quic_lost_packets();
     let bandwidth_plateau_exits = runtime.closed_startup_bandwidth_plateau();
     let uring_quic_send_submits = runtime.uring_quic_send_submits();
+    let uring_quic_send_sqes = runtime.uring_quic_send_sqes();
+    let uring_quic_send_sqe_segments = runtime.uring_quic_send_sqe_segments();
+    let uring_quic_send_sqe_max_segments = runtime.uring_quic_send_sqe_max_segments();
     assert_eq!(client_plateau_exits, 0, "unexpected client-side plateau");
 
     let throughput_mbps = (downloaded as f64 * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
@@ -651,6 +678,10 @@ fn run_download(
         lost_packets,
         bandwidth_plateau_exits,
         uring_quic_send_submits,
+        uring_quic_send_sqes,
+        uring_quic_send_sqe_segments,
+        uring_quic_send_sqe_max_segments,
+        udp_gso_enabled,
         io_uring_shards,
         udp_echo_rtts_ms,
     }
@@ -658,7 +689,14 @@ fn run_download(
 
 #[test]
 fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
-    let stats = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, false, false, false);
+    let stats = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: false,
+        enable_io_uring: false,
+        enable_udp_gso: false,
+        force_coarse_timer: false,
+    });
     eprintln!(
         "[150ms BBR2 pure TCP] elapsed={:?} mbps={:.2} batches={} pkts={} avg_pkts={:.2} sleeps={} precise={} closed_conns={} srv_sent={} lost={} plateau={}",
         stats.elapsed,
@@ -692,7 +730,14 @@ fn bbr2_150ms_rtt_tokio_pure_tcp_download_ramps_without_bandwidth_plateau() {
 
 #[test]
 fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_hol() {
-    let stats = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, true, false, false);
+    let stats = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: true,
+        enable_io_uring: false,
+        enable_udp_gso: false,
+        force_coarse_timer: false,
+    });
     eprintln!("[150ms BBR2 mixed TCP+UDP] {stats:?}");
     assert_eq!(stats.bytes, DOWNLOAD_BYTES);
     assert_server_stats_collected(&stats, DOWNLOAD_BYTES);
@@ -723,8 +768,22 @@ fn bbr2_150ms_rtt_tokio_mixed_tcp_and_udp_download_ramps_without_plateau_or_udp_
 
 #[test]
 fn bbr2_150ms_rtt_coarse_timer_fallback_pure_tcp_and_mixed_tcp_udp() {
-    let pure = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, false, false, true);
-    let mixed = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, true, false, true);
+    let pure = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: false,
+        enable_io_uring: false,
+        enable_udp_gso: false,
+        force_coarse_timer: true,
+    });
+    let mixed = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: true,
+        enable_io_uring: false,
+        enable_udp_gso: false,
+        force_coarse_timer: true,
+    });
     eprintln!("[150ms BBR2 coarse pure TCP] {pure:?}");
     eprintln!("[150ms BBR2 coarse mixed TCP+UDP] {mixed:?}");
     assert_eq!(pure.precise_pacing_sleeps, 0);
@@ -742,7 +801,14 @@ fn bbr2_150ms_rtt_coarse_timer_fallback_pure_tcp_and_mixed_tcp_udp() {
 
 #[test]
 fn bbr2_loopback_tokio_single_connection_batches_past_two_packet_quantum() {
-    let stats = run_download(None, LOOPBACK_BATCH_BYTES, false, false, false);
+    let stats = run_download(DownloadOptions {
+        one_way_delay: None,
+        download_bytes: LOOPBACK_BATCH_BYTES,
+        mixed_udp: false,
+        enable_io_uring: false,
+        enable_udp_gso: false,
+        force_coarse_timer: false,
+    });
     eprintln!("[loopback BBR2 Tokio batching] {stats:?}");
     assert_eq!(stats.bytes, LOOPBACK_BATCH_BYTES);
     assert_server_stats_collected(&stats, LOOPBACK_BATCH_BYTES);
@@ -760,11 +826,26 @@ fn bbr2_150ms_rtt_io_uring_pure_tcp_and_mixed_tcp_udp() {
         return;
     }
 
-    let pure = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, false, true, false);
-    let mixed = run_download(Some(ONE_WAY_DELAY), DOWNLOAD_BYTES, true, true, false);
+    let pure = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: false,
+        enable_io_uring: true,
+        enable_udp_gso: false,
+        force_coarse_timer: false,
+    });
+    let mixed = run_download(DownloadOptions {
+        one_way_delay: Some(ONE_WAY_DELAY),
+        download_bytes: DOWNLOAD_BYTES,
+        mixed_udp: true,
+        enable_io_uring: true,
+        enable_udp_gso: false,
+        force_coarse_timer: false,
+    });
     eprintln!("[150ms BBR2 io_uring pure TCP] {pure:?}");
     eprintln!("[150ms BBR2 io_uring mixed TCP+UDP] {mixed:?}");
 
+    let min_expected_sqe_segments = (DOWNLOAD_BYTES / MAX_DATAGRAM_SIZE) as u64;
     for stats in [&pure, &mixed] {
         assert_eq!(
             stats.io_uring_shards, 1,
@@ -775,6 +856,11 @@ fn bbr2_150ms_rtt_io_uring_pure_tcp_and_mixed_tcp_udp() {
         assert_eq!(stats.bandwidth_plateau_exits, 0, "{stats:?}");
         assert_eq!(stats.lost_packets, 0, "{stats:?}");
         assert!(stats.uring_quic_send_submits > 0, "{stats:?}");
+        assert!(stats.uring_quic_send_sqes > 0, "{stats:?}");
+        assert!(
+            stats.uring_quic_send_sqe_segments >= min_expected_sqe_segments,
+            "io_uring SQE segment count unexpectedly low (expected >= {min_expected_sqe_segments}): {stats:?}"
+        );
         let packets_per_submit =
             stats.server_sent_packets as f64 / stats.uring_quic_send_submits as f64;
         assert!(
@@ -802,17 +888,45 @@ fn bbr2_loopback_io_uring_single_connection_batches_past_two_packet_quantum() {
         return;
     }
 
-    let stats = run_download(None, LOOPBACK_BATCH_BYTES, false, true, false);
+    let stats = run_download(DownloadOptions {
+        one_way_delay: None,
+        download_bytes: LOOPBACK_BATCH_BYTES,
+        mixed_udp: false,
+        enable_io_uring: true,
+        enable_udp_gso: true,
+        force_coarse_timer: false,
+    });
     eprintln!("[loopback BBR2 io_uring batching] {stats:?}");
     assert_eq!(stats.io_uring_shards, 1, "{stats:?}");
+    assert_eq!(
+        stats.udp_gso_enabled, 1,
+        "expected UDP GSO to remain enabled on Linux loopback: {stats:?}"
+    );
     assert_eq!(stats.bytes, LOOPBACK_BATCH_BYTES);
     assert_server_stats_collected(&stats, LOOPBACK_BATCH_BYTES);
     assert_eq!(stats.lost_packets, 0, "{stats:?}");
     assert!(stats.uring_quic_send_submits > 0, "{stats:?}");
+    assert!(stats.uring_quic_send_sqes > 0, "{stats:?}");
+    let min_expected_sqe_segments = (LOOPBACK_BATCH_BYTES / MAX_DATAGRAM_SIZE) as u64;
+    assert!(
+        stats.uring_quic_send_sqe_segments >= min_expected_sqe_segments,
+        "io_uring SQE segment count unexpectedly low (expected >= {min_expected_sqe_segments}): {stats:?}"
+    );
     let packets_per_submit =
         stats.server_sent_packets as f64 / stats.uring_quic_send_submits as f64;
     assert!(
         packets_per_submit > 8.0,
         "BBRv2 minimum send_quantum must not cap single-connection io_uring batches to 2 packets (packets_per_submit={packets_per_submit:.2}): {stats:?}"
+    );
+    let avg_segments_per_sqe =
+        stats.uring_quic_send_sqe_segments as f64 / stats.uring_quic_send_sqes as f64;
+    assert!(
+        avg_segments_per_sqe > 8.0,
+        "BBRv2 minimum send_quantum must not cap per-SQE GSO coalescing to 2 segments (avg_segments_per_sqe={avg_segments_per_sqe:.2}): {stats:?}"
+    );
+    assert!(
+        stats.uring_quic_send_sqe_max_segments > 8,
+        "expected GSO SendMsg SQEs to coalesce past 8 segments (max={}): {stats:?}",
+        stats.uring_quic_send_sqe_max_segments
     );
 }

@@ -665,6 +665,9 @@ pub(crate) struct ShardUring {
     fixed_files: bool,
     recv_armed: bool,
     wake_armed: bool,
+    quic_send_sqes: u64,
+    quic_send_sqe_segments: u64,
+    quic_send_sqe_max_segments: u64,
     #[cfg(test)]
     fail_next_sqe_pushes: usize,
     #[cfg(test)]
@@ -797,6 +800,9 @@ impl ShardUring {
             fixed_files,
             recv_armed: false,
             wake_armed: false,
+            quic_send_sqes: 0,
+            quic_send_sqe_segments: 0,
+            quic_send_sqe_max_segments: 0,
             #[cfg(test)]
             fail_next_sqe_pushes: 0,
             #[cfg(test)]
@@ -851,6 +857,21 @@ impl ShardUring {
     #[inline]
     pub(crate) fn udp_gso_enabled(&self) -> bool {
         self.udp_gso
+    }
+
+    #[inline]
+    pub(crate) fn quic_send_sqes(&self) -> u64 {
+        self.quic_send_sqes
+    }
+
+    #[inline]
+    pub(crate) fn quic_send_sqe_segments(&self) -> u64 {
+        self.quic_send_sqe_segments
+    }
+
+    #[inline]
+    pub(crate) fn quic_send_sqe_max_segments(&self) -> u64 {
+        self.quic_send_sqe_max_segments
     }
 
     #[inline]
@@ -1850,16 +1871,22 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) {
-        let sqe = {
+        let (sqe, segments) = {
             let slot = &mut self.quic_send.slots[slot_id as usize];
             if !self.udp_gso && slot.segments > 1 {
                 slot.send_individually(std_socket, metrics);
                 self.quic_send.bookkeeping.release_staged(slot_id);
                 return;
             }
-            slot.prepare_sqe(slot_id, self.quic_fd, self.fixed_files, self.udp_gso)
+            let segments = slot.segments;
+            let sqe = slot.prepare_sqe(slot_id, self.quic_fd, self.fixed_files, self.udp_gso);
+            (sqe, segments)
         };
         if self.push_sqe(sqe) {
+            let segments = segments as u64;
+            self.quic_send_sqes += 1;
+            self.quic_send_sqe_segments += segments;
+            self.quic_send_sqe_max_segments = self.quic_send_sqe_max_segments.max(segments);
             self.quic_send.bookkeeping.submit_staged(slot_id);
         } else {
             self.quic_send.slots[slot_id as usize].send_individually(std_socket, metrics);
@@ -3270,5 +3297,91 @@ mod tests {
             }
             table.check_invariants();
         }
+    }
+
+    #[test]
+    fn quic_send_sqe_segments_reflect_gso_coalescing_and_two_packet_cap() {
+        let try_open_gso_ring =
+            || -> Option<(UdpSocket, ShardUring, Arc<ShardMetrics>, SocketAddr)> {
+                let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+                server.set_nonblocking(true).unwrap();
+                let server_addr = server.local_addr().unwrap();
+                let wake = Arc::new(ShardWake::new().unwrap());
+                let uring = match ShardUring::try_new(server.as_raw_fd(), wake, 1350, false, true) {
+                    Ok(uring) => uring,
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOSYS)
+                                | Some(libc::EPERM)
+                                | Some(libc::EINVAL)
+                                | Some(libc::EOPNOTSUPP)
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(err) => panic!("unexpected ShardUring init failure: {err}"),
+                };
+                let metrics = crate::metrics::Metrics::new(false)
+                    .register_listener(server_addr, "http3", "none", 1, true, false)
+                    .pop()
+                    .expect("single shard metrics");
+                Some((server, uring, metrics, server_addr))
+            };
+
+        let Some((server_unbounded, mut uring_unbounded, metrics_unbounded, from_unbounded)) =
+            try_open_gso_ring()
+        else {
+            return;
+        };
+        let peer: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+        let payload = [0xABu8; 1200];
+        let info = quiche::SendInfo {
+            from: from_unbounded,
+            to: peer,
+            at: Instant::now(),
+        };
+
+        uring_unbounded.start_quic_group(&server_unbounded, &metrics_unbounded);
+        for _ in 0..16 {
+            uring_unbounded.push_quic_packet(
+                &payload,
+                info,
+                MAX_DATAGRAM_SIZE,
+                true,
+                &server_unbounded,
+                &metrics_unbounded,
+            );
+        }
+        uring_unbounded.finish_quic_group(&server_unbounded, &metrics_unbounded);
+        assert_eq!(uring_unbounded.quic_send_sqes(), 1);
+        assert_eq!(uring_unbounded.quic_send_sqe_segments(), 16);
+        assert_eq!(uring_unbounded.quic_send_sqe_max_segments(), 16);
+
+        let Some((server_capped, mut uring_capped, metrics_capped, from_capped)) =
+            try_open_gso_ring()
+        else {
+            return;
+        };
+        let info_capped = quiche::SendInfo {
+            from: from_capped,
+            to: peer,
+            at: Instant::now(),
+        };
+        uring_capped.start_quic_group(&server_capped, &metrics_capped);
+        for _ in 0..16 {
+            uring_capped.push_quic_packet(
+                &payload,
+                info_capped,
+                2 * payload.len(),
+                true,
+                &server_capped,
+                &metrics_capped,
+            );
+        }
+        uring_capped.finish_quic_group(&server_capped, &metrics_capped);
+        assert_eq!(uring_capped.quic_send_sqes(), 8);
+        assert_eq!(uring_capped.quic_send_sqe_segments(), 16);
+        assert_eq!(uring_capped.quic_send_sqe_max_segments(), 2);
     }
 }

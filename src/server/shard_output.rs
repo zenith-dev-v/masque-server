@@ -10,9 +10,36 @@ const MAX_READY_BATCH_CONNECTIONS: usize = 8;
 /// Cap per-quantum UDP GSO coalescing on `io_uring` native-datagram
 /// connections so combined QUIC+target rounds do not emit 32-segment
 /// unpaced super-packets that burst-lock interactive datagram peers.
-/// Bulk TCP/stream connections retain the full `quiche` send quantum.
+/// Bulk TCP/stream connections coalesce up to the per-batch datagram ceiling.
 #[cfg(target_os = "linux")]
 const MAX_URING_UDP_GSO_SEGMENTS: usize = 8;
+
+#[cfg(target_os = "linux")]
+const BATCH_BYTE_LIMIT: usize = crate::net::quic::UDP_MAX_GSO_PAYLOAD;
+#[cfg(not(target_os = "linux"))]
+const BATCH_BYTE_LIMIT: usize = MAX_DATAGRAM_SIZE;
+
+fn effective_send_quantum(
+    share_connection: bool,
+    quiche_send_quantum: usize,
+    max_packet_size: usize,
+    cap_udp_gso_burst: bool,
+) -> usize {
+    let quantum = if share_connection {
+        quiche_send_quantum
+            .max(max_packet_size)
+            .min(MAX_DATAGRAM_SIZE)
+    } else {
+        MAX_DATAGRAM_SIZE
+    };
+    #[cfg(target_os = "linux")]
+    if cap_udp_gso_burst {
+        return quantum.min(max_packet_size.saturating_mul(MAX_URING_UDP_GSO_SEGMENTS));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cap_udp_gso_burst;
+    quantum
+}
 
 impl Shard {
     /// Reject unverified Basic credentials with the same empty 404 as an
@@ -100,11 +127,12 @@ impl Shard {
                 let write_cap = max_packet_size
                     .max(max_datagram_size)
                     .min(MAX_DATAGRAM_SIZE);
-                let send_quantum = client
-                    .quic
-                    .send_quantum()
-                    .max(max_packet_size)
-                    .min(MAX_DATAGRAM_SIZE);
+                let send_quantum = effective_send_quantum(
+                    share_connection,
+                    client.quic.send_quantum(),
+                    max_packet_size,
+                    false,
+                );
                 let mut generated_bytes = 0;
                 let mut quiche_done = false;
                 let mut pacing_blocked = false;
@@ -135,8 +163,9 @@ impl Shard {
                     && batch.packet_count() + client.deferred_send.len() < MAX_BATCH_PACKETS
                     // Keep combined batch payloads bounded, even when a single
                     // connection coalesces beyond its minimum BBRv2 quantum.
-                    && (batch.packet_count() == 0 || batch.byte_count() < MAX_DATAGRAM_SIZE)
-                    && (!share_connection || generated_bytes < send_quantum)
+                    && (batch.packet_count() == queued_before
+                        || batch.byte_count().saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT)
+                    && generated_bytes < send_quantum
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
                     let quic = &mut client.quic;
@@ -230,7 +259,7 @@ impl Shard {
                     && quiche_done
                     && !deferred
                     && batch.packet_count() < MAX_BATCH_PACKETS
-                    && batch.byte_count() < MAX_DATAGRAM_SIZE
+                    && batch.byte_count().saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT
                 {
                     // Only share a completed quantum of already ready packets.
                     // Flush in this round, without waiting for another event.
@@ -347,15 +376,12 @@ impl Shard {
                 } else {
                     MAX_BATCH_PACKETS
                 };
-                let mut send_quantum = client
-                    .quic
-                    .send_quantum()
-                    .max(max_packet_size)
-                    .min(MAX_DATAGRAM_SIZE);
-                if cap_udp_gso_burst {
-                    send_quantum = send_quantum
-                        .min(max_packet_size.saturating_mul(MAX_URING_UDP_GSO_SEGMENTS));
-                }
+                let send_quantum = effective_send_quantum(
+                    share_connection,
+                    client.quic.send_quantum(),
+                    max_packet_size,
+                    cap_udp_gso_burst,
+                );
                 let mut generated_bytes = 0;
                 let mut quiche_done = false;
                 let mut pacing_blocked = false;
@@ -391,8 +417,9 @@ impl Shard {
                 while !pacing_blocked
                     && batch_packets - queued_before < max_quantum_packets
                     && batch_packets + client.deferred_send.len() < MAX_BATCH_PACKETS
-                    && (batch_packets == 0 || batch_bytes < MAX_DATAGRAM_SIZE)
-                    && (!share_connection || generated_bytes < send_quantum)
+                    && (batch_packets == queued_before
+                        || batch_bytes.saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT)
+                    && generated_bytes < send_quantum
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
                     let quic = &mut client.quic;
@@ -495,7 +522,7 @@ impl Shard {
                     && quiche_done
                     && !deferred
                     && batch_packets < MAX_BATCH_PACKETS
-                    && batch_bytes < MAX_DATAGRAM_SIZE
+                    && batch_bytes.saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT
                 {
                     break;
                 }
@@ -642,5 +669,30 @@ mod tests {
         assert!(!client.is_authenticated_active());
         assert!(!client.uses_precise_pacing());
         assert_eq!(client.pacing_horizon(PacingTimer::Coarse), PACING_HORIZON);
+    }
+
+    #[test]
+    fn effective_send_quantum_avoids_two_packet_floor_for_unshared_flows() {
+        let two_packet_floor = 2 * 1350;
+        assert_eq!(
+            effective_send_quantum(false, two_packet_floor, 1350, false),
+            MAX_DATAGRAM_SIZE
+        );
+        assert_eq!(
+            effective_send_quantum(true, two_packet_floor, 1350, false),
+            two_packet_floor
+        );
+        assert_eq!(effective_send_quantum(true, 900, 1350, false), 1350);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                effective_send_quantum(false, two_packet_floor, 1350, true),
+                MAX_URING_UDP_GSO_SEGMENTS * 1350
+            );
+            assert_eq!(
+                effective_send_quantum(true, 32 * 1350, 1350, true),
+                MAX_URING_UDP_GSO_SEGMENTS * 1350
+            );
+        }
     }
 }

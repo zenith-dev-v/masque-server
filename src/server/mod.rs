@@ -553,6 +553,9 @@ impl Server {
             closed_quic_lost_packets: AtomicU64::new(0),
             closed_startup_bandwidth_plateau: AtomicU64::new(0),
             uring_quic_send_submits: AtomicU64::new(0),
+            uring_quic_send_sqes: AtomicU64::new(0),
+            uring_quic_send_sqe_segments: AtomicU64::new(0),
+            uring_quic_send_sqe_max_segments: AtomicU64::new(0),
             forward_tx,
             forward_slots,
             tun_tx,
@@ -1220,6 +1223,9 @@ struct Shared {
     closed_quic_lost_packets: AtomicU64,
     closed_startup_bandwidth_plateau: AtomicU64,
     uring_quic_send_submits: AtomicU64,
+    uring_quic_send_sqes: AtomicU64,
+    uring_quic_send_sqe_segments: AtomicU64,
+    uring_quic_send_sqe_max_segments: AtomicU64,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
@@ -1322,6 +1328,20 @@ impl Shared {
         self.uring_quic_send_submits.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_uring_quic_send_sqe_stats(
+        &self,
+        sqes: u64,
+        segments: u64,
+        max_segments: u64,
+    ) {
+        self.uring_quic_send_sqes.fetch_add(sqes, Ordering::Release);
+        self.uring_quic_send_sqe_segments
+            .fetch_add(segments, Ordering::Release);
+        self.uring_quic_send_sqe_max_segments
+            .fetch_max(max_segments, Ordering::Release);
+    }
+
     pub(super) fn record_closed_connection_stats(&self, quic: &crate::connection::ServerQuic) {
         for stats in quic.path_stats() {
             self.closed_quic_sent_packets
@@ -1402,5 +1422,21 @@ impl ServerRuntimeHandle {
 
     pub fn uring_quic_send_submits(&self) -> u64 {
         self.shared.uring_quic_send_submits.load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqes(&self) -> u64 {
+        self.shared.uring_quic_send_sqes.load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqe_segments(&self) -> u64 {
+        self.shared
+            .uring_quic_send_sqe_segments
+            .load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqe_max_segments(&self) -> u64 {
+        self.shared
+            .uring_quic_send_sqe_max_segments
+            .load(Ordering::Acquire)
     }
 }
