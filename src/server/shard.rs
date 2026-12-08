@@ -3,6 +3,13 @@
 use super::*;
 use crate::tunnel::ip::IpTunnel;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TokioWakeup {
+    pub(super) deadline: Instant,
+    pub(super) precise: bool,
+    pub(super) is_pacing: bool,
+}
+
 /// One shard: an independent event loop over its own share of connections.
 pub(super) struct Shard {
     pub(super) index: usize,
@@ -243,6 +250,39 @@ impl Shard {
         self.run_tokio(shutdown).await
     }
 
+    /// Select the next wakeup deadline and whether it corresponds to a pending
+    /// deferred-send pacing release.
+    pub(super) fn select_tokio_wakeup(
+        &self,
+        next_idle_sweep: Instant,
+        drain_deadline: Option<Instant>,
+    ) -> TokioWakeup {
+        let mut wakeup = TokioWakeup {
+            deadline: next_idle_sweep,
+            precise: false,
+            is_pacing: false,
+        };
+        if let Some((index, deadline)) = self.timers.next_wakeup()
+            && deadline <= wakeup.deadline
+        {
+            wakeup.deadline = deadline;
+            if let Some(client) = self.connections.get(&index)
+                && client.deferred_send.deadline() == Some(deadline)
+            {
+                wakeup.is_pacing = true;
+                wakeup.precise = client.uses_precise_pacing();
+            }
+        }
+        if let Some(deadline) = drain_deadline
+            && deadline < wakeup.deadline
+        {
+            wakeup.deadline = deadline;
+            wakeup.precise = false;
+            wakeup.is_pacing = false;
+        }
+        wakeup
+    }
+
     async fn run_tokio(mut self, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         let socket = self.socket.as_ref().expect("Tokio shard socket present");
         let udp_gro_enabled = socket.udp_gro_enabled();
@@ -300,30 +340,10 @@ impl Shard {
             }
             let mut stateless_retries = 0usize;
 
-            let mut next_wakeup = next_idle_sweep;
-            let mut precise_wakeup = false;
-            let mut is_pacing_wakeup = false;
-            if let Some((index, deadline)) = self.timers.next_wakeup()
-                && deadline <= next_wakeup
-            {
-                next_wakeup = deadline;
-                let has_deferred = self
-                    .connections
-                    .get(&index)
-                    .is_some_and(|client| client.deferred_send.deadline().is_some());
-                is_pacing_wakeup = has_deferred;
-                precise_wakeup = self
-                    .connections
-                    .get(&index)
-                    .is_some_and(ClientConnection::uses_precise_pacing);
-            }
-            if let Some(deadline) = drain_deadline
-                && deadline < next_wakeup
-            {
-                next_wakeup = deadline;
-                precise_wakeup = false;
-                is_pacing_wakeup = false;
-            }
+            let wakeup = self.select_tokio_wakeup(next_idle_sweep, drain_deadline);
+            let next_wakeup = wakeup.deadline;
+            let precise_wakeup = wakeup.precise;
+            let is_pacing_wakeup = wakeup.is_pacing;
 
             enum Event {
                 PacketBatch(std::io::Result<usize>),

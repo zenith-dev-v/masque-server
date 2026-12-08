@@ -73,6 +73,18 @@ impl Shard {
         batch: &mut SendPacketBatch,
         pacing_timer: crate::connection::PacingTimer,
     ) {
+        self.drive_connections_with_clock(dirty, out, batch, pacing_timer, Instant::now)
+            .await;
+    }
+
+    async fn drive_connections_with_clock<F: FnMut() -> Instant>(
+        &mut self,
+        dirty: &[u64],
+        out: &mut [u8],
+        batch: &mut SendPacketBatch,
+        pacing_timer: crate::connection::PacingTimer,
+        mut clock: F,
+    ) {
         let socket = self.socket.as_mut().expect("Tokio shard socket present");
         let connections = &mut self.connections;
         let timers = &mut self.timers;
@@ -147,7 +159,7 @@ impl Shard {
                 // group retained by the previous loop once its first packet
                 // is due. Release up to one pacing horizon ahead to batch sends.
                 if let Some(deadline) = client.deferred_send.deadline() {
-                    let now = *quantum_now.get_or_insert_with(Instant::now);
+                    let now = *quantum_now.get_or_insert_with(&mut clock);
                     if deadline > now {
                         break;
                     }
@@ -179,13 +191,13 @@ impl Shard {
                         // Pure TCP connections may prefetch across one horizon;
                         // datagram/mixed connections hold at most one boundary packet.
                         let immediate = deferred.len() == 0 && {
-                            let cached = *quantum_now.get_or_insert_with(Instant::now);
+                            let cached = *quantum_now.get_or_insert_with(&mut clock);
                             crate::connection::within_pacing_horizon(
                                 cached,
                                 send_info.at,
                                 pacing_horizon,
                             ) || {
-                                let fresh = Instant::now();
+                                let fresh = clock();
                                 quantum_now = Some(fresh);
                                 crate::connection::within_pacing_horizon(
                                     fresh,
@@ -583,6 +595,7 @@ mod tests {
             .load_priv_key_from_pem_file(key.to_str().unwrap())
             .unwrap();
         config.set_application_protos(&[b"h3"]).unwrap();
+        config.set_max_idle_timeout(30_000);
         config.verify_peer(false);
         config.enable_dgram(true, 8, 8);
         if let Some(cc) = cc_algorithm {
@@ -723,9 +736,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn drive_connections_uses_widened_coarse_horizon_at_high_rtt() {
-        let dir = crate::test_support::TempDir::new("shard-output-coarse-horizon");
+    async fn bind_test_server(label: &str) -> crate::server::Server {
+        let dir = crate::test_support::TempDir::new(label);
         let (cert, key, _) =
             crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
         let mut config = crate::config::ServerConfig::default();
@@ -738,8 +750,12 @@ mod tests {
         config.quic.enable_io_uring = false;
         config.quic.enable_udp_gso = false;
         config.quic.cc_algorithm = "bbr2".into();
+        crate::server::Server::bind(config).await.unwrap()
+    }
 
-        let mut server = crate::server::Server::bind(config).await.unwrap();
+    #[tokio::test]
+    async fn drive_connections_uses_widened_coarse_horizon_at_high_rtt() {
+        let mut server = bind_test_server("shard-output-coarse-horizon").await;
         let shard_addr = server.listen_addrs()[0];
         let shard = &mut server.shards[0];
 
@@ -763,25 +779,25 @@ mod tests {
         );
         shard.connections.insert(1, client);
 
-        let schedule_pair = |client: &mut ClientConnection| {
+        let fixed_now = Instant::now();
+        let schedule_boundary_packets = |client: &mut ClientConnection| {
             client.deferred_send.discard();
-            let now = Instant::now();
-            client.deferred_send.schedule(
-                b"due-now",
-                quiche::SendInfo {
-                    from: shard_addr,
-                    to: peer_addr,
-                    at: now,
-                },
-            );
-            client.deferred_send.schedule(
-                b"at-3ms",
-                quiche::SendInfo {
-                    from: shard_addr,
-                    to: peer_addr,
-                    at: now + Duration::from_millis(3),
-                },
-            );
+            for (payload, offset) in [
+                (&b"due-now"[..], Duration::ZERO),
+                (&b"at-1ms"[..], Duration::from_millis(1)),
+                (&b"past-1ms"[..], Duration::from_micros(1_001)),
+                (&b"at-5ms"[..], Duration::from_millis(5)),
+                (&b"past-5ms"[..], Duration::from_micros(5_001)),
+            ] {
+                client.deferred_send.schedule(
+                    payload,
+                    quiche::SendInfo {
+                        from: shard_addr,
+                        to: peer_addr,
+                        at: fixed_now + offset,
+                    },
+                );
+            }
         };
         let recv_udp = |rx: &std::net::UdpSocket, expected: usize| -> Vec<Vec<u8>> {
             let mut out = Vec::new();
@@ -806,13 +822,24 @@ mod tests {
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut batch = SendPacketBatch::new();
 
-        // Precise timer keeps a strict 1 ms pacing horizon: 3 ms packet stays deferred.
-        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        // Precise timer keeps a strict 1 ms pacing horizon even if thread
+        // preemption delays driving past 1 ms.
+        schedule_boundary_packets(shard.connections.get_mut(&1).unwrap());
+        std::thread::sleep(Duration::from_millis(5));
         shard
-            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Precise)
+            .drive_connections_with_clock(&[1], &mut out, &mut batch, PacingTimer::Precise, || {
+                fixed_now
+            })
             .await;
-        assert_eq!(recv_udp(&peer_rx, 1), vec![b"due-now".to_vec()]);
-        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
+        assert_eq!(
+            recv_udp(&peer_rx, 2),
+            vec![b"due-now".to_vec(), b"at-1ms".to_vec()]
+        );
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 3);
+        assert_eq!(
+            shard.connections.get(&1).unwrap().deferred_send.deadline(),
+            Some(fixed_now + Duration::from_micros(1_001))
+        );
         assert_eq!(
             shard
                 .shared
@@ -821,16 +848,27 @@ mod tests {
             1_000
         );
 
-        // Coarse timer on mixed TCP+UDP widens horizon to 5 ms and releases the 3 ms packet.
-        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        // Coarse timer on mixed TCP+UDP widens horizon to 5 ms and stops at 5 ms.
+        schedule_boundary_packets(shard.connections.get_mut(&1).unwrap());
         shard
-            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .drive_connections_with_clock(&[1], &mut out, &mut batch, PacingTimer::Coarse, || {
+                fixed_now
+            })
             .await;
         assert_eq!(
-            recv_udp(&peer_rx, 2),
-            vec![b"due-now".to_vec(), b"at-3ms".to_vec()]
+            recv_udp(&peer_rx, 4),
+            vec![
+                b"due-now".to_vec(),
+                b"at-1ms".to_vec(),
+                b"past-1ms".to_vec(),
+                b"at-5ms".to_vec(),
+            ]
         );
-        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 0);
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
+        assert_eq!(
+            shard.connections.get(&1).unwrap().deferred_send.deadline(),
+            Some(fixed_now + Duration::from_micros(5_001))
+        );
         assert_eq!(
             shard
                 .shared
@@ -846,24 +884,139 @@ mod tests {
             .unwrap()
             .streams
             .remove::<PendingUdpTunnel>(&4);
-        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        schedule_boundary_packets(shard.connections.get_mut(&1).unwrap());
         shard
-            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .drive_connections_with_clock(&[1], &mut out, &mut batch, PacingTimer::Coarse, || {
+                fixed_now
+            })
             .await;
         assert_eq!(
-            recv_udp(&peer_rx, 2),
-            vec![b"due-now".to_vec(), b"at-3ms".to_vec()]
+            recv_udp(&peer_rx, 4),
+            vec![
+                b"due-now".to_vec(),
+                b"at-1ms".to_vec(),
+                b"past-1ms".to_vec(),
+                b"at-5ms".to_vec(),
+            ]
         );
-        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 0);
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
+        assert_eq!(
+            shard.connections.get(&1).unwrap().deferred_send.deadline(),
+            Some(fixed_now + Duration::from_micros(5_001))
+        );
 
         // Unauthenticated connections never widen past the 1 ms pacing horizon.
         shard.connections.get_mut(&1).unwrap().first_auth_deadline =
             Some(Instant::now() + Duration::from_secs(10));
-        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        schedule_boundary_packets(shard.connections.get_mut(&1).unwrap());
         shard
-            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .drive_connections_with_clock(&[1], &mut out, &mut batch, PacingTimer::Coarse, || {
+                fixed_now
+            })
             .await;
-        assert_eq!(recv_udp(&peer_rx, 1), vec![b"due-now".to_vec()]);
-        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
+        assert_eq!(
+            recv_udp(&peer_rx, 2),
+            vec![b"due-now".to_vec(), b"at-1ms".to_vec()]
+        );
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 3);
+        assert_eq!(
+            shard.connections.get(&1).unwrap().deferred_send.deadline(),
+            Some(fixed_now + Duration::from_micros(1_001))
+        );
+    }
+
+    #[tokio::test]
+    async fn select_tokio_wakeup_counts_pacing_only_when_deferred_deadline_wins() {
+        let mut server = bind_test_server("shard-tokio-wakeup-classification").await;
+        let shard = &mut server.shards[0];
+
+        let (_pipe, mut client) = established_client();
+        client.index = 1;
+        client.streams.insert(0, PendingTcpTunnel::staging(0));
+        let quic_timeout = client
+            .quic
+            .timeout_instant()
+            .expect("established QUIC connection has idle timeout");
+        let far_idle = quic_timeout + Duration::from_secs(60);
+        let addr: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+        // 1. Deferred packet earlier than QUIC/auth deadlines -> pacing + precise wakeup.
+        let deferred_early = quic_timeout - Duration::from_secs(5);
+        client.deferred_send.schedule(
+            b"early",
+            quiche::SendInfo {
+                from: addr,
+                to: addr,
+                at: deferred_early,
+            },
+        );
+        shard.connections.insert(1, client);
+        Shard::reschedule(shard.connections.get_mut(&1).unwrap(), &mut shard.timers);
+        let wakeup = shard.select_tokio_wakeup(far_idle, None);
+        assert_eq!(wakeup.deadline, deferred_early);
+        assert!(wakeup.is_pacing);
+        assert!(wakeup.precise);
+
+        // 2. QUIC timeout earlier than pending deferred packet -> NOT a pacing wakeup.
+        let client = shard.connections.get_mut(&1).unwrap();
+        client.deferred_send.discard();
+        let deferred_late = quic_timeout + Duration::from_secs(5);
+        client.deferred_send.schedule(
+            b"late",
+            quiche::SendInfo {
+                from: addr,
+                to: addr,
+                at: deferred_late,
+            },
+        );
+        Shard::reschedule(client, &mut shard.timers);
+        let wakeup = shard.select_tokio_wakeup(far_idle, None);
+        assert_eq!(wakeup.deadline, quic_timeout);
+        assert!(!wakeup.is_pacing);
+        assert!(!wakeup.precise);
+
+        // 3. First-auth deadline earlier than deferred packet -> NOT a pacing wakeup.
+        let client = shard.connections.get_mut(&1).unwrap();
+        let auth_early = quic_timeout - Duration::from_secs(10);
+        client.first_auth_deadline = Some(auth_early);
+        Shard::reschedule(client, &mut shard.timers);
+        let wakeup = shard.select_tokio_wakeup(far_idle, None);
+        assert_eq!(wakeup.deadline, auth_early);
+        assert!(!wakeup.is_pacing);
+        assert!(!wakeup.precise);
+
+        // 4. Unauthenticated deferred packet earlier than auth/QUIC -> pacing, NOT precise.
+        let client = shard.connections.get_mut(&1).unwrap();
+        client.first_auth_deadline = Some(quic_timeout + Duration::from_secs(10));
+        client.deferred_send.discard();
+        client.deferred_send.schedule(
+            b"unauth-early",
+            quiche::SendInfo {
+                from: addr,
+                to: addr,
+                at: deferred_early,
+            },
+        );
+        Shard::reschedule(client, &mut shard.timers);
+        let wakeup = shard.select_tokio_wakeup(far_idle, None);
+        assert_eq!(wakeup.deadline, deferred_early);
+        assert!(wakeup.is_pacing);
+        assert!(!wakeup.precise);
+
+        // 5. Idle sweep or drain deadline earlier than deferred packet -> NOT a pacing wakeup.
+        let client = shard.connections.get_mut(&1).unwrap();
+        client.first_auth_deadline = None;
+        Shard::reschedule(client, &mut shard.timers);
+        let earlier_idle = deferred_early - Duration::from_secs(1);
+        let wakeup = shard.select_tokio_wakeup(earlier_idle, None);
+        assert_eq!(wakeup.deadline, earlier_idle);
+        assert!(!wakeup.is_pacing);
+        assert!(!wakeup.precise);
+
+        let earlier_drain = deferred_early - Duration::from_secs(2);
+        let wakeup = shard.select_tokio_wakeup(far_idle, Some(earlier_drain));
+        assert_eq!(wakeup.deadline, earlier_drain);
+        assert!(!wakeup.is_pacing);
+        assert!(!wakeup.precise);
     }
 }
