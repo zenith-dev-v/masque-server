@@ -7,6 +7,15 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.6 - 2026-12-08
+
+### Fixed
+
+- Prevent premature BBRv2 Startup exit on high-latency HTTP/3 downloads,
+  including connections that carry both TCP and UDP traffic.
+- Restore larger QUIC send batches for unshared connections while preserving
+  the burst limit for interactive UDP datagrams on Linux io_uring.
+
 ## 0.1.5 - 2026-12-04
 
 ### Added
