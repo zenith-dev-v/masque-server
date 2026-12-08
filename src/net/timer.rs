@@ -27,7 +27,7 @@ impl DeadlineTimer {
         Self {}
     }
 
-    fn has_precise_timer(&self) -> bool {
+    pub(crate) fn has_precise_timer(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
             self.precise.is_some()
@@ -37,7 +37,7 @@ impl DeadlineTimer {
     }
 
     /// Preserve receive-before-timeout behavior and avoid arming timerfd while
-    /// socket I/O is already ready. Datagram-only deadlines keep Tokio timers.
+    /// socket I/O is already ready. Unauthenticated or non-pacing deadlines keep Tokio timers.
     pub(crate) async fn timeout_at<F: std::future::Future>(
         &mut self,
         deadline: Instant,

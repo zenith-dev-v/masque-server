@@ -546,6 +546,25 @@ impl Server {
             tun_readers_active: AtomicUsize::new(0),
             tun_readers_peak: AtomicUsize::new(0),
             started_shards: AtomicUsize::new(0),
+            pacing_sleeps: AtomicU64::new(0),
+            precise_pacing_sleeps: AtomicU64::new(0),
+            pacing_wakeup_overshoot_us_total: AtomicU64::new(0),
+            pacing_wakeup_overshoot_us_max: AtomicU64::new(0),
+            max_precise_pacing_horizon_us: AtomicU64::new(0),
+            max_coarse_pacing_horizon_us: AtomicU64::new(0),
+            closed_connections_observed: AtomicU64::new(0),
+            closed_quic_sent_packets: AtomicU64::new(0),
+            closed_quic_lost_packets: AtomicU64::new(0),
+            closed_quic_max_cwnd: AtomicU64::new(0),
+            closed_quic_max_bandwidth: AtomicU64::new(0),
+            closed_startup_bandwidth_plateau: AtomicU64::new(0),
+            closed_startup_loss_exits: AtomicU64::new(0),
+            closed_startup_exit_cwnd: AtomicU64::new(0),
+            closed_startup_exit_bandwidth: AtomicU64::new(0),
+            uring_quic_send_submits: AtomicU64::new(0),
+            uring_quic_send_sqes: AtomicU64::new(0),
+            uring_quic_send_sqe_segments: AtomicU64::new(0),
+            uring_quic_send_sqe_max_segments: AtomicU64::new(0),
             forward_tx,
             forward_slots,
             tun_tx,
@@ -738,6 +757,24 @@ impl Server {
                 shard.force_io_uring_init_failure = true;
             }
         }
+    }
+
+    /// Force Tokio shards to fall back to the coarse runtime timer wheel in
+    /// integration tests so cross-platform pacing fallback behavior can be tested
+    /// on Linux too.
+    #[doc(hidden)]
+    pub fn force_coarse_timer_for_test(&mut self) {
+        for shard in &mut self.shards {
+            shard.force_coarse_timer = true;
+        }
+    }
+
+    /// Report whether the host Linux kernel supports the required `io_uring`
+    /// opcodes for QUIC shards.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn io_uring_supported_for_test() -> bool {
+        crate::net::quic_uring::is_supported()
     }
 
     /// Run every shard until they all stop.
@@ -1188,6 +1225,25 @@ struct Shared {
     tun_readers_peak: AtomicUsize,
     /// Number of HTTP/3 shards that finished backend startup and entered their loop.
     started_shards: AtomicUsize,
+    pacing_sleeps: AtomicU64,
+    precise_pacing_sleeps: AtomicU64,
+    pacing_wakeup_overshoot_us_total: AtomicU64,
+    pacing_wakeup_overshoot_us_max: AtomicU64,
+    max_precise_pacing_horizon_us: AtomicU64,
+    max_coarse_pacing_horizon_us: AtomicU64,
+    closed_connections_observed: AtomicU64,
+    closed_quic_sent_packets: AtomicU64,
+    closed_quic_lost_packets: AtomicU64,
+    closed_quic_max_cwnd: AtomicU64,
+    closed_quic_max_bandwidth: AtomicU64,
+    closed_startup_bandwidth_plateau: AtomicU64,
+    closed_startup_loss_exits: AtomicU64,
+    closed_startup_exit_cwnd: AtomicU64,
+    closed_startup_exit_bandwidth: AtomicU64,
+    uring_quic_send_submits: AtomicU64,
+    uring_quic_send_sqes: AtomicU64,
+    uring_quic_send_sqe_segments: AtomicU64,
+    uring_quic_send_sqe_max_segments: AtomicU64,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
@@ -1277,6 +1333,88 @@ impl Shared {
     pub(super) fn record_shard_started(&self) {
         self.started_shards.fetch_add(1, Ordering::Release);
     }
+
+    pub(super) fn record_pacing_sleep(&self, precise: bool, overshoot: Duration) {
+        self.pacing_sleeps.fetch_add(1, Ordering::Relaxed);
+        if precise {
+            self.precise_pacing_sleeps.fetch_add(1, Ordering::Relaxed);
+        }
+        let overshoot_us = overshoot.as_micros().min(u64::MAX as u128) as u64;
+        self.pacing_wakeup_overshoot_us_total
+            .fetch_add(overshoot_us, Ordering::Relaxed);
+        self.pacing_wakeup_overshoot_us_max
+            .fetch_max(overshoot_us, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_pacing_horizon(
+        &self,
+        timer: crate::connection::PacingTimer,
+        horizon: Duration,
+    ) {
+        let micros = horizon.as_micros().min(u64::MAX as u128) as u64;
+        let slot = match timer {
+            crate::connection::PacingTimer::Precise => &self.max_precise_pacing_horizon_us,
+            crate::connection::PacingTimer::Coarse => &self.max_coarse_pacing_horizon_us,
+        };
+        if micros > slot.load(Ordering::Relaxed) {
+            slot.fetch_max(micros, Ordering::Release);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_uring_quic_send_submit(&self) {
+        self.uring_quic_send_submits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_uring_quic_send_sqe_stats(
+        &self,
+        sqes: u64,
+        segments: u64,
+        max_segments: u64,
+    ) {
+        self.uring_quic_send_sqes.fetch_add(sqes, Ordering::Release);
+        self.uring_quic_send_sqe_segments
+            .fetch_add(segments, Ordering::Release);
+        self.uring_quic_send_sqe_max_segments
+            .fetch_max(max_segments, Ordering::Release);
+    }
+
+    pub(super) fn record_closed_connection_stats(&self, quic: &crate::connection::ServerQuic) {
+        for stats in quic.path_stats() {
+            self.closed_quic_sent_packets
+                .fetch_add(stats.sent as u64, Ordering::Relaxed);
+            self.closed_quic_lost_packets
+                .fetch_add(stats.lost as u64, Ordering::Relaxed);
+            self.closed_quic_max_cwnd
+                .fetch_max(stats.cwnd as u64, Ordering::Relaxed);
+            if let Some(bw) = stats.max_bandwidth {
+                self.closed_quic_max_bandwidth
+                    .fetch_max(bw, Ordering::Relaxed);
+            }
+            if let Some(exit) = stats.startup_exit {
+                match exit.reason {
+                    quiche::StartupExitReason::BandwidthPlateau => {
+                        self.closed_startup_bandwidth_plateau
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.closed_startup_exit_cwnd
+                            .fetch_max(exit.cwnd as u64, Ordering::Relaxed);
+                        if let Some(bw) = exit.bandwidth {
+                            self.closed_startup_exit_bandwidth
+                                .fetch_max(bw, Ordering::Relaxed);
+                        }
+                    }
+                    quiche::StartupExitReason::Loss => {
+                        self.closed_startup_loss_exits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.closed_connections_observed
+            .fetch_add(1, Ordering::Release);
+    }
 }
 
 pub(super) struct TunReaderGuard {
@@ -1309,5 +1447,107 @@ impl ServerRuntimeHandle {
 
     pub fn started_shards(&self) -> usize {
         self.shared.started_shards.load(Ordering::Acquire)
+    }
+
+    pub fn pacing_sleeps(&self) -> u64 {
+        self.shared.pacing_sleeps.load(Ordering::Relaxed)
+    }
+
+    pub fn precise_pacing_sleeps(&self) -> u64 {
+        self.shared.precise_pacing_sleeps.load(Ordering::Relaxed)
+    }
+
+    pub fn pacing_wakeup_overshoot_us_total(&self) -> u64 {
+        self.shared
+            .pacing_wakeup_overshoot_us_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn pacing_wakeup_overshoot_us_max(&self) -> u64 {
+        self.shared
+            .pacing_wakeup_overshoot_us_max
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn max_precise_pacing_horizon(&self) -> Duration {
+        Duration::from_micros(
+            self.shared
+                .max_precise_pacing_horizon_us
+                .load(Ordering::Acquire),
+        )
+    }
+
+    pub fn max_coarse_pacing_horizon(&self) -> Duration {
+        Duration::from_micros(
+            self.shared
+                .max_coarse_pacing_horizon_us
+                .load(Ordering::Acquire),
+        )
+    }
+
+    pub fn closed_connections_observed(&self) -> u64 {
+        self.shared
+            .closed_connections_observed
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_quic_sent_packets(&self) -> u64 {
+        self.shared.closed_quic_sent_packets.load(Ordering::Acquire)
+    }
+
+    pub fn closed_quic_lost_packets(&self) -> u64 {
+        self.shared.closed_quic_lost_packets.load(Ordering::Acquire)
+    }
+
+    pub fn closed_quic_max_cwnd(&self) -> u64 {
+        self.shared.closed_quic_max_cwnd.load(Ordering::Acquire)
+    }
+
+    pub fn closed_quic_max_bandwidth(&self) -> u64 {
+        self.shared
+            .closed_quic_max_bandwidth
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_bandwidth_plateau(&self) -> u64 {
+        self.shared
+            .closed_startup_bandwidth_plateau
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_loss_exits(&self) -> u64 {
+        self.shared
+            .closed_startup_loss_exits
+            .load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_exit_cwnd(&self) -> u64 {
+        self.shared.closed_startup_exit_cwnd.load(Ordering::Acquire)
+    }
+
+    pub fn closed_startup_exit_bandwidth(&self) -> u64 {
+        self.shared
+            .closed_startup_exit_bandwidth
+            .load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_submits(&self) -> u64 {
+        self.shared.uring_quic_send_submits.load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqes(&self) -> u64 {
+        self.shared.uring_quic_send_sqes.load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqe_segments(&self) -> u64 {
+        self.shared
+            .uring_quic_send_sqe_segments
+            .load(Ordering::Acquire)
+    }
+
+    pub fn uring_quic_send_sqe_max_segments(&self) -> u64 {
+        self.shared
+            .uring_quic_send_sqe_max_segments
+            .load(Ordering::Acquire)
     }
 }

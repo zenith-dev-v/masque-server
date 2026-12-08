@@ -3,6 +3,13 @@
 use super::*;
 use crate::tunnel::ip::IpTunnel;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TokioWakeup {
+    pub(super) deadline: Instant,
+    pub(super) precise: bool,
+    pub(super) is_pacing: bool,
+}
+
 /// One shard: an independent event loop over its own share of connections.
 pub(super) struct Shard {
     pub(super) index: usize,
@@ -44,6 +51,7 @@ pub(super) struct Shard {
     pub(super) wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
     #[cfg(target_os = "linux")]
     pub(super) force_io_uring_init_failure: bool,
+    pub(super) force_coarse_timer: bool,
     /// Connections with work pending in the current event-loop round.
     pub(super) dirty: DirtySet,
     /// Connections ordered by their next QUIC or pacing deadline.
@@ -222,6 +230,7 @@ impl Shard {
             wake,
             #[cfg(target_os = "linux")]
             force_io_uring_init_failure: false,
+            force_coarse_timer: false,
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
@@ -239,6 +248,39 @@ impl Shard {
             return self.run_uring(shutdown, wake).await;
         }
         self.run_tokio(shutdown).await
+    }
+
+    /// Select the next wakeup deadline and whether it corresponds to a pending
+    /// deferred-send pacing release.
+    pub(super) fn select_tokio_wakeup(
+        &self,
+        next_idle_sweep: Instant,
+        drain_deadline: Option<Instant>,
+    ) -> TokioWakeup {
+        let mut wakeup = TokioWakeup {
+            deadline: next_idle_sweep,
+            precise: false,
+            is_pacing: false,
+        };
+        if let Some((index, deadline)) = self.timers.next_wakeup()
+            && deadline <= wakeup.deadline
+        {
+            wakeup.deadline = deadline;
+            if let Some(client) = self.connections.get(&index)
+                && client.deferred_send.deadline() == Some(deadline)
+            {
+                wakeup.is_pacing = true;
+                wakeup.precise = client.uses_precise_pacing();
+            }
+        }
+        if let Some(deadline) = drain_deadline
+            && deadline < wakeup.deadline
+        {
+            wakeup.deadline = deadline;
+            wakeup.precise = false;
+            wakeup.is_pacing = false;
+        }
+        wakeup
     }
 
     async fn run_tokio(mut self, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
@@ -281,7 +323,11 @@ impl Shard {
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
         let mut applied_roster_generation = self.shared.clients.generation();
         let mut serviced: Vec<u64> = Vec::new();
-        let mut deadline_timer = DeadlineTimer::new();
+        let mut deadline_timer = if self.force_coarse_timer {
+            DeadlineTimer::default()
+        } else {
+            DeadlineTimer::new()
+        };
         self.shared.record_shard_started();
 
         loop {
@@ -294,22 +340,10 @@ impl Shard {
             }
             let mut stateless_retries = 0usize;
 
-            let mut next_wakeup = next_idle_sweep;
-            let mut precise_wakeup = false;
-            if let Some((index, deadline)) = self.timers.next_wakeup()
-                && deadline <= next_wakeup
-            {
-                next_wakeup = deadline;
-                precise_wakeup = self.connections.get(&index).is_some_and(|client| {
-                    client.uses_precise_tcp_pacing() && client.deferred_send.deadline().is_some()
-                });
-            }
-            if let Some(deadline) = drain_deadline
-                && deadline < next_wakeup
-            {
-                next_wakeup = deadline;
-                precise_wakeup = false;
-            }
+            let wakeup = self.select_tokio_wakeup(next_idle_sweep, drain_deadline);
+            let next_wakeup = wakeup.deadline;
+            let precise_wakeup = wakeup.precise;
+            let is_pacing_wakeup = wakeup.is_pacing;
 
             enum Event {
                 PacketBatch(std::io::Result<usize>),
@@ -472,7 +506,15 @@ impl Shard {
                     self.handle_auth_result(outcome);
                 }
                 Event::AuthDone(None) => {}
-                Event::Timeout => {}
+                Event::Timeout => {
+                    if is_pacing_wakeup {
+                        let overshoot = Instant::now().saturating_duration_since(next_wakeup);
+                        self.shared.record_pacing_sleep(
+                            precise_wakeup && deadline_timer.has_precise_timer(),
+                            overshoot,
+                        );
+                    }
+                }
             }
 
             if self.shared.forward_tx.len() > 1 {
@@ -534,7 +576,12 @@ impl Shard {
                 }
             }
 
-            self.drive_connections(&serviced, &mut out, &mut send_batch)
+            let pacing_timer = if deadline_timer.has_precise_timer() {
+                crate::connection::PacingTimer::Precise
+            } else {
+                crate::connection::PacingTimer::Coarse
+            };
+            self.drive_connections(&serviced, &mut out, &mut send_batch, pacing_timer)
                 .await;
 
             self.remove_closed_connections(&serviced);
@@ -600,6 +647,7 @@ impl Shard {
 
             if let Some(client) = self.connections.remove(index) {
                 self.timers.cancel(client.index);
+                self.shared.record_closed_connection_stats(&client.quic);
                 info!(connection_index = client.index, "connection closed");
                 if !client.streams.rows::<IpTunnel>().is_empty() {
                     let mut pool = self
@@ -743,7 +791,7 @@ impl Shard {
                         udp_gso,
                     )
                 };
-                let uring = match uring_result {
+                let mut uring = match uring_result {
                     Ok(uring) => uring,
                     Err(error) => {
                         let _ = startup_tx.send(UringStartup::Fallback {
@@ -760,7 +808,13 @@ impl Shard {
                 let _rt_guard = rt.enter();
                 // Keep the raw QUIC fd valid while the ring drains on drop.
                 let outcome =
-                    self.run_uring_loop(uring, &std_socket, &thread_shutdown, &thread_abort);
+                    self.run_uring_loop(&mut uring, &std_socket, &thread_shutdown, &thread_abort);
+                self.shared.record_uring_quic_send_sqe_stats(
+                    uring.quic_send_sqes(),
+                    uring.quic_send_sqe_segments(),
+                    uring.quic_send_sqe_max_segments(),
+                );
+                drop(uring);
                 let _ = done_tx.send(outcome);
             })
             .context("failed to spawn io_uring shard thread")?;
@@ -821,7 +875,7 @@ impl Shard {
     #[cfg(target_os = "linux")]
     fn run_uring_loop(
         &mut self,
-        mut uring: crate::net::quic_uring::ShardUring,
+        uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
         shutdown_flag: &std::sync::atomic::AtomicBool,
         abort_flag: &std::sync::atomic::AtomicBool,
@@ -1093,7 +1147,7 @@ impl Shard {
                     else {
                         break;
                     };
-                    self.handle_udp_setup_result_uring(result, &mut uring);
+                    self.handle_udp_setup_result_uring(result, uring);
                 }
                 for _ in 0..16 {
                     let Some(outcome) = pending
@@ -1121,6 +1175,7 @@ impl Shard {
                 self.flush_forward_batches(&mut forward_batches);
             }
 
+            let mut has_unsubmitted_quic_sends = false;
             if !stateless_batch.is_empty() {
                 uring.start_quic_group(std_socket, &metrics);
                 stateless_batch.for_each_packet(|packet, from, to| {
@@ -1139,6 +1194,7 @@ impl Shard {
                     );
                 });
                 uring.finish_quic_group(std_socket, &metrics);
+                has_unsubmitted_quic_sends = true;
                 self.metrics.record_quic_retries_sent(stateless_retries);
             }
 
@@ -1148,14 +1204,14 @@ impl Shard {
             if !shutting_down {
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
-                self.retry_udp_connect_responses_uring(&serviced, &mut uring);
+                self.retry_udp_connect_responses_uring(&serviced, uring);
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);
                 let target_sqes_before = uring.pending_sqes();
                 self.relay_client_datagrams_uring(
                     &serviced,
-                    &mut uring,
+                    uring,
                     std_socket,
                     &mut target_stage_buf,
                     &mut tun_send,
@@ -1188,7 +1244,8 @@ impl Shard {
                 }
             }
 
-            self.drive_connections_uring(&serviced, &mut out, &mut uring, std_socket);
+            has_unsubmitted_quic_sends |=
+                self.drive_connections_uring(&serviced, &mut out, uring, std_socket);
             self.remove_closed_connections(&serviced);
 
             if shutting_down {
@@ -1249,6 +1306,9 @@ impl Shard {
                 || next_wakeup <= now
             {
                 let _ = uring.submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
@@ -1296,6 +1356,9 @@ impl Shard {
             if wake_now {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
@@ -1303,13 +1366,27 @@ impl Shard {
             if wait.is_zero() {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
             if let Err(err) = uring.submit_and_wait(wait) {
                 error!(shard = self.index, %err, "io_uring submit_and_wait error");
             }
+            if has_unsubmitted_quic_sends {
+                self.shared.record_uring_quic_send_submit();
+            }
             uring.wake().leave_sleep();
+        }
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        for (_, client) in self.connections.drain() {
+            self.shared.record_closed_connection_stats(&client.quic);
         }
     }
 }

@@ -13,7 +13,7 @@ pub(crate) const MAX_DATAGRAM_SIZE: usize = 65_535;
 pub(crate) const MAX_BATCH_PACKETS: usize = 64;
 
 #[cfg(target_os = "linux")]
-pub(super) const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
+pub(crate) const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
 #[cfg(target_os = "linux")]
 const CONTROL_WORDS: usize = 4;
 
