@@ -126,14 +126,27 @@ pub(crate) struct DeferredSend {
     spare_bytes: usize,
 }
 
+/// Timer resolution driving shard pacing wakeups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacingTimer {
+    /// Sub-millisecond kernel timer (`timerfd` or `io_uring` timeout).
+    Precise,
+    /// Coarse runtime timer wheel (`tokio::time`), subject to ~1ms+ jitter.
+    Coarse,
+}
+
 const MAX_DEFERRED_PACKETS: usize = 64;
 const MAX_DEFERRED_BYTES: usize = 128 * 1024;
-/// Keep batching independent of timer precision. Packets may be released at
-/// most this far ahead of quiche's desired time to amortize timer wakeups.
+/// Keep batching bounded under high-resolution timers. Packets may be released
+/// at most this far ahead of quiche's desired time to amortize wakeups.
 pub(crate) const PACING_HORIZON: std::time::Duration = std::time::Duration::from_millis(1);
 
-pub(crate) fn within_pacing_horizon(now: std::time::Instant, release: std::time::Instant) -> bool {
-    release.saturating_duration_since(now) <= PACING_HORIZON
+pub(crate) fn within_pacing_horizon(
+    now: std::time::Instant,
+    release: std::time::Instant,
+    horizon: std::time::Duration,
+) -> bool {
+    release.saturating_duration_since(now) <= horizon
 }
 
 impl DeferredSend {
@@ -150,9 +163,11 @@ impl DeferredSend {
             && self.bytes.saturating_add(max_packet_size) <= MAX_DEFERRED_BYTES
     }
 
-    pub(crate) fn can_prefetch(&self) -> bool {
+    pub(crate) fn can_prefetch(&self, horizon: std::time::Duration) -> bool {
         match (self.packets.front(), self.packets.back()) {
-            (Some((_, first)), Some((_, last))) => within_pacing_horizon(first.at, last.at),
+            (Some((_, first)), Some((_, last))) => {
+                within_pacing_horizon(first.at, last.at, horizon)
+            }
             _ => true,
         }
     }
@@ -488,12 +503,49 @@ impl ClientConnection {
         self.streams.tunnel_count() + self.pending_error_responses.len()
     }
 
-    /// Use finer deadline wakeups only for TCP-only connections. A pending
-    /// non-TCP setup or authentication retains ordinary datagram scheduling.
-    pub(crate) fn uses_precise_tcp_pacing(&self) -> bool {
-        let tcp =
-            self.streams.rows::<TcpTunnel>().len() + self.streams.rows::<PendingTcpTunnel>().len();
-        tcp != 0 && tcp == self.tunnel_count() && self.streams.rows::<AwaitingAuth>().is_empty()
+    /// True once any required initial authentication succeeded, the connection
+    /// holds at least one tunnel, and QUIC is not closing/draining/errored.
+    pub(crate) fn is_authenticated_active(&self) -> bool {
+        self.first_auth_deadline.is_none()
+            && self.quic.is_established()
+            && self.streams.tunnel_count() > 0
+            && self.quic.local_error().is_none()
+            && !self.quic.is_draining()
+            && !self.quic.is_closed()
+    }
+
+    /// Arm Linux `timerfd` for any authenticated active connection with a
+    /// pending pacing release so UDP/IP and mixed connections do not suffer
+    /// coarse timer-wheel overshoot.
+    pub(crate) fn uses_precise_pacing(&self) -> bool {
+        self.is_authenticated_active() && self.deferred_send.deadline().is_some()
+    }
+
+    /// True when the connection has active or pending UDP/IP datagram tunnels.
+    pub(crate) fn has_datagram_tunnels(&self) -> bool {
+        !self.streams.rows::<UdpTunnel>().is_empty()
+            || !self.streams.rows::<PendingUdpTunnel>().is_empty()
+            || !self.streams.rows::<IpTunnel>().is_empty()
+            || !self.streams.rows::<std::time::Instant>().is_empty()
+    }
+
+    /// Allow multi-packet prefetching across a pacing deadline only when no
+    /// interactive UDP/IP tunnel shares the connection, avoiding head-of-line
+    /// blocking datagrams behind a prefetched TCP burst.
+    pub(crate) fn allows_deferred_prefetch(&self) -> bool {
+        !self.has_datagram_tunnels()
+    }
+
+    /// Pacing release horizon for this connection under the active timer backend.
+    /// Coarse runtime timers use quiche's RTT-scaled horizon (`(rtt / 8).clamp(1ms, 5ms)`)
+    /// on authenticated active connections to prevent high-RTT BBRv2 stalling.
+    pub(crate) fn pacing_horizon(&self, timer: PacingTimer) -> std::time::Duration {
+        match timer {
+            PacingTimer::Coarse if self.is_authenticated_active() => {
+                self.quic.max_release_into_future()
+            }
+            _ => PACING_HORIZON,
+        }
     }
 
     /// Publish tunnel gauges once after this connection's event-loop work.
@@ -563,7 +615,8 @@ mod tests {
         for micros in [10, 510, 1010, 1011] {
             deferred.schedule(&[1], send_info(now + Duration::from_micros(micros)));
         }
-        assert!(!deferred.can_prefetch());
+        assert!(!deferred.can_prefetch(PACING_HORIZON));
+        assert!(deferred.can_prefetch(Duration::from_millis(5)));
         assert_eq!(deferred.deadline(), Some(now + Duration::from_micros(10)));
         let horizon = now + Duration::from_micros(1010);
         for _ in 0..3 {
@@ -584,7 +637,7 @@ mod tests {
         deferred.schedule(b"first", send_info(now + Duration::from_millis(1)));
         deferred.schedule(b"second", send_info(now + Duration::from_micros(1200)));
         assert!(
-            deferred.can_prefetch(),
+            deferred.can_prefetch(PACING_HORIZON),
             "200us spacing must not end prefetch"
         );
         assert_eq!(deferred.deadline(), Some(now + Duration::from_millis(1)));
@@ -640,5 +693,19 @@ mod tests {
         assert_eq!(udp.buffer_early_udp_datagram(b"first"), Some(true));
         let buffered = udp.take_early_udp_datagrams().unwrap();
         assert_eq!(buffered.into_payloads(), vec![b"first".to_vec()]);
+    }
+
+    #[test]
+    fn within_pacing_horizon_scales_with_timer_horizon() {
+        let now = Instant::now();
+        let at_3ms = now + Duration::from_millis(3);
+        assert!(!within_pacing_horizon(now, at_3ms, PACING_HORIZON));
+        assert!(within_pacing_horizon(now, at_3ms, Duration::from_millis(5)));
+
+        let mut deferred = DeferredSend::default();
+        deferred.schedule(b"a", send_info(now + Duration::from_millis(1)));
+        deferred.schedule(b"b", send_info(now + Duration::from_millis(4)));
+        assert!(!deferred.can_prefetch(PACING_HORIZON));
+        assert!(deferred.can_prefetch(Duration::from_millis(5)));
     }
 }

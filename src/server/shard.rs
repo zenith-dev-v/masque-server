@@ -44,6 +44,7 @@ pub(super) struct Shard {
     pub(super) wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
     #[cfg(target_os = "linux")]
     pub(super) force_io_uring_init_failure: bool,
+    pub(super) force_coarse_timer: bool,
     /// Connections with work pending in the current event-loop round.
     pub(super) dirty: DirtySet,
     /// Connections ordered by their next QUIC or pacing deadline.
@@ -222,6 +223,7 @@ impl Shard {
             wake,
             #[cfg(target_os = "linux")]
             force_io_uring_init_failure: false,
+            force_coarse_timer: false,
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
@@ -281,7 +283,11 @@ impl Shard {
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
         let mut applied_roster_generation = self.shared.clients.generation();
         let mut serviced: Vec<u64> = Vec::new();
-        let mut deadline_timer = DeadlineTimer::new();
+        let mut deadline_timer = if self.force_coarse_timer {
+            DeadlineTimer::default()
+        } else {
+            DeadlineTimer::new()
+        };
         self.shared.record_shard_started();
 
         loop {
@@ -296,19 +302,27 @@ impl Shard {
 
             let mut next_wakeup = next_idle_sweep;
             let mut precise_wakeup = false;
+            let mut is_pacing_wakeup = false;
             if let Some((index, deadline)) = self.timers.next_wakeup()
                 && deadline <= next_wakeup
             {
                 next_wakeup = deadline;
-                precise_wakeup = self.connections.get(&index).is_some_and(|client| {
-                    client.uses_precise_tcp_pacing() && client.deferred_send.deadline().is_some()
-                });
+                let has_deferred = self
+                    .connections
+                    .get(&index)
+                    .is_some_and(|client| client.deferred_send.deadline().is_some());
+                is_pacing_wakeup = has_deferred;
+                precise_wakeup = self
+                    .connections
+                    .get(&index)
+                    .is_some_and(ClientConnection::uses_precise_pacing);
             }
             if let Some(deadline) = drain_deadline
                 && deadline < next_wakeup
             {
                 next_wakeup = deadline;
                 precise_wakeup = false;
+                is_pacing_wakeup = false;
             }
 
             enum Event {
@@ -472,7 +486,13 @@ impl Shard {
                     self.handle_auth_result(outcome);
                 }
                 Event::AuthDone(None) => {}
-                Event::Timeout => {}
+                Event::Timeout => {
+                    if is_pacing_wakeup {
+                        self.shared.record_pacing_sleep(
+                            precise_wakeup && deadline_timer.has_precise_timer(),
+                        );
+                    }
+                }
             }
 
             if self.shared.forward_tx.len() > 1 {
@@ -534,7 +554,12 @@ impl Shard {
                 }
             }
 
-            self.drive_connections(&serviced, &mut out, &mut send_batch)
+            let pacing_timer = if deadline_timer.has_precise_timer() {
+                crate::connection::PacingTimer::Precise
+            } else {
+                crate::connection::PacingTimer::Coarse
+            };
+            self.drive_connections(&serviced, &mut out, &mut send_batch, pacing_timer)
                 .await;
 
             self.remove_closed_connections(&serviced);
@@ -600,6 +625,7 @@ impl Shard {
 
             if let Some(client) = self.connections.remove(index) {
                 self.timers.cancel(client.index);
+                self.shared.record_closed_connection_stats(&client.quic);
                 info!(connection_index = client.index, "connection closed");
                 if !client.streams.rows::<IpTunnel>().is_empty() {
                     let mut pool = self
@@ -638,6 +664,7 @@ impl Shard {
 
     fn force_release_remaining_connections(&mut self) {
         for client in self.connections.values() {
+            self.shared.record_closed_connection_stats(&client.quic);
             for tunnel in client.streams.values::<IpTunnel>() {
                 self.shared
                     .address_pool

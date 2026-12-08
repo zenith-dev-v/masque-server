@@ -546,6 +546,12 @@ impl Server {
             tun_readers_active: AtomicUsize::new(0),
             tun_readers_peak: AtomicUsize::new(0),
             started_shards: AtomicUsize::new(0),
+            pacing_sleeps: AtomicU64::new(0),
+            precise_pacing_sleeps: AtomicU64::new(0),
+            closed_quic_sent_packets: AtomicU64::new(0),
+            closed_quic_lost_packets: AtomicU64::new(0),
+            closed_startup_bandwidth_plateau: AtomicU64::new(0),
+            uring_submits: AtomicU64::new(0),
             forward_tx,
             forward_slots,
             tun_tx,
@@ -737,6 +743,16 @@ impl Server {
             if shard_index.is_none_or(|target| shard.index == target) {
                 shard.force_io_uring_init_failure = true;
             }
+        }
+    }
+
+    /// Force Tokio shards to fall back to the coarse runtime timer wheel in
+    /// integration tests so cross-platform pacing fallback behavior can be tested
+    /// on Linux too.
+    #[doc(hidden)]
+    pub fn force_coarse_timer_for_test(&mut self) {
+        for shard in &mut self.shards {
+            shard.force_coarse_timer = true;
         }
     }
 
@@ -1188,6 +1204,12 @@ struct Shared {
     tun_readers_peak: AtomicUsize,
     /// Number of HTTP/3 shards that finished backend startup and entered their loop.
     started_shards: AtomicUsize,
+    pacing_sleeps: AtomicU64,
+    precise_pacing_sleeps: AtomicU64,
+    closed_quic_sent_packets: AtomicU64,
+    closed_quic_lost_packets: AtomicU64,
+    closed_startup_bandwidth_plateau: AtomicU64,
+    uring_submits: AtomicU64,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
@@ -1277,6 +1299,33 @@ impl Shared {
     pub(super) fn record_shard_started(&self) {
         self.started_shards.fetch_add(1, Ordering::Release);
     }
+
+    pub(super) fn record_pacing_sleep(&self, precise: bool) {
+        self.pacing_sleeps.fetch_add(1, Ordering::Relaxed);
+        if precise {
+            self.precise_pacing_sleeps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_uring_submit(&self) {
+        self.uring_submits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_closed_connection_stats(&self, quic: &crate::connection::ServerQuic) {
+        for stats in quic.path_stats() {
+            self.closed_quic_sent_packets
+                .fetch_add(stats.sent as u64, Ordering::Relaxed);
+            self.closed_quic_lost_packets
+                .fetch_add(stats.lost as u64, Ordering::Relaxed);
+            if let Some(exit) = stats.startup_exit
+                && exit.reason == quiche::StartupExitReason::BandwidthPlateau
+            {
+                self.closed_startup_bandwidth_plateau
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 pub(super) struct TunReaderGuard {
@@ -1309,5 +1358,31 @@ impl ServerRuntimeHandle {
 
     pub fn started_shards(&self) -> usize {
         self.shared.started_shards.load(Ordering::Acquire)
+    }
+
+    pub fn pacing_sleeps(&self) -> u64 {
+        self.shared.pacing_sleeps.load(Ordering::Relaxed)
+    }
+
+    pub fn precise_pacing_sleeps(&self) -> u64 {
+        self.shared.precise_pacing_sleeps.load(Ordering::Relaxed)
+    }
+
+    pub fn closed_quic_sent_packets(&self) -> u64 {
+        self.shared.closed_quic_sent_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn closed_quic_lost_packets(&self) -> u64 {
+        self.shared.closed_quic_lost_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn closed_startup_bandwidth_plateau(&self) -> u64 {
+        self.shared
+            .closed_startup_bandwidth_plateau
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn uring_submits(&self) -> u64 {
+        self.shared.uring_submits.load(Ordering::Relaxed)
     }
 }

@@ -44,6 +44,7 @@ impl Shard {
         dirty: &[u64],
         out: &mut [u8],
         batch: &mut SendPacketBatch,
+        pacing_timer: crate::connection::PacingTimer,
     ) {
         let socket = self.socket.as_mut().expect("Tokio shard socket present");
         let connections = &mut self.connections;
@@ -87,10 +88,11 @@ impl Shard {
                 client.pending_error_responses.retry(h3, &mut client.quic);
             }
             client.flush_capsule_output();
+            let pacing_horizon = client.pacing_horizon(pacing_timer);
+            let allow_deferred_prefetch = client.allows_deferred_prefetch();
 
-            // Build at most one congestion-control send quantum at a time.
-            // Linux can collapse equal-sized packets into one GSO aggregate;
-            // remaining messages are still emitted by one sendmmsg syscall.
+            // Drain up to a bounded batch of pacing-ready packets per iteration
+            // without truncating single-connection streams at minimum quantum.
             loop {
                 let queued_before = batch.packet_count();
                 batch.start_group();
@@ -111,15 +113,16 @@ impl Shard {
                 // `quiche::Connection::send()` serializes and accounts a
                 // packet before returning its desired release time. Resume a
                 // group retained by the previous loop once its first packet
-                // is due. Release up to one timer tick ahead to batch sends.
+                // is due. Release up to one pacing horizon ahead to batch sends.
                 if let Some(deadline) = client.deferred_send.deadline() {
                     let now = *quantum_now.get_or_insert_with(Instant::now);
                     if deadline > now {
                         break;
                     }
-                    let release_horizon = now + crate::connection::PACING_HORIZON;
-                    while let Some((packet, send_info)) =
-                        client.deferred_send.take_if_due(release_horizon)
+                    let release_horizon = now + pacing_horizon;
+                    while batch.packet_count() < MAX_BATCH_PACKETS
+                        && let Some((packet, send_info)) =
+                            client.deferred_send.take_if_due(release_horizon)
                     {
                         generated_bytes += packet.len();
                         batch.push(&packet, send_info, socket.udp_gso_enabled(), send_quantum);
@@ -130,31 +133,39 @@ impl Shard {
 
                 while !pacing_blocked
                     && batch.packet_count() + client.deferred_send.len() < MAX_BATCH_PACKETS
-                    // A shared batch retains at most one datagram beyond
-                    // this byte limit, even with larger configured packets.
-                    && (queued_before == 0 || batch.byte_count() < MAX_DATAGRAM_SIZE)
-                    && generated_bytes < send_quantum
+                    // Keep combined batch payloads bounded, even when a single
+                    // connection coalesces beyond its minimum BBRv2 quantum.
+                    && (batch.packet_count() == 0 || batch.byte_count() < MAX_DATAGRAM_SIZE)
+                    && (!share_connection || generated_bytes < send_quantum)
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
                     let quic = &mut client.quic;
                     let deferred = &mut client.deferred_send;
                     let mut handle_packet = |packet: &[u8], send_info: quiche::SendInfo| -> bool {
                         // Serialize a bounded group ahead of its release time.
-                        // Packets within one timer tick can share this send; later
-                        // packets remain bounded in the deferred queue.
+                        // Pure TCP connections may prefetch across one horizon;
+                        // datagram/mixed connections hold at most one boundary packet.
                         let immediate = deferred.len() == 0 && {
                             let cached = *quantum_now.get_or_insert_with(Instant::now);
-                            crate::connection::within_pacing_horizon(cached, send_info.at) || {
+                            crate::connection::within_pacing_horizon(
+                                cached,
+                                send_info.at,
+                                pacing_horizon,
+                            ) || {
                                 let fresh = Instant::now();
                                 quantum_now = Some(fresh);
-                                crate::connection::within_pacing_horizon(fresh, send_info.at)
+                                crate::connection::within_pacing_horizon(
+                                    fresh,
+                                    send_info.at,
+                                    pacing_horizon,
+                                )
                             }
                         };
                         if immediate {
                             true
                         } else {
                             deferred.schedule(packet, send_info);
-                            if !deferred.can_prefetch() {
+                            if !allow_deferred_prefetch || !deferred.can_prefetch(pacing_horizon) {
                                 pacing_blocked = true;
                             }
                             false
@@ -179,6 +190,7 @@ impl Shard {
                                 Err(e) => {
                                     error!(%e, "quiche send error");
                                     quic.close(false, 0x1, b"send error").ok();
+                                    deferred.discard();
                                     quiche_done = true;
                                     break;
                                 }
@@ -200,6 +212,7 @@ impl Shard {
                         Err(e) => {
                             error!(%e, "quiche send error");
                             quic.close(false, 0x1, b"send error").ok();
+                            client.deferred_send.discard();
                             quiche_done = true;
                             break;
                         }
@@ -281,6 +294,7 @@ impl Shard {
                 uring.finish_quic_group(std_socket, metrics);
                 if uring.pending_sqes() > 0 {
                     let _ = uring.submit();
+                    self.shared.record_uring_submit();
                 }
                 batch_packets = 0;
                 batch_bytes = 0;
@@ -312,6 +326,8 @@ impl Shard {
                 client.pending_error_responses.retry(h3, &mut client.quic);
             }
             client.flush_capsule_output();
+            let pacing_horizon = client.pacing_horizon(crate::connection::PacingTimer::Precise);
+            let allow_deferred_prefetch = client.allows_deferred_prefetch();
 
             loop {
                 let queued_before = batch_packets;
@@ -345,9 +361,11 @@ impl Shard {
                     if deadline > now {
                         break;
                     }
-                    let release_horizon = now + crate::connection::PACING_HORIZON;
-                    while let Some((packet, send_info)) =
-                        client.deferred_send.take_if_due(release_horizon)
+                    let release_horizon = now + pacing_horizon;
+                    while batch_packets - queued_before < max_quantum_packets
+                        && batch_packets < MAX_BATCH_PACKETS
+                        && let Some((packet, send_info)) =
+                            client.deferred_send.take_if_due(release_horizon)
                     {
                         generated_bytes += packet.len();
                         batch_packets += 1;
@@ -368,8 +386,8 @@ impl Shard {
                 while !pacing_blocked
                     && batch_packets - queued_before < max_quantum_packets
                     && batch_packets + client.deferred_send.len() < MAX_BATCH_PACKETS
-                    && (queued_before == 0 || batch_bytes < MAX_DATAGRAM_SIZE)
-                    && generated_bytes < send_quantum
+                    && (batch_packets == 0 || batch_bytes < MAX_DATAGRAM_SIZE)
+                    && (!share_connection || generated_bytes < send_quantum)
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
                     let quic = &mut client.quic;
@@ -377,17 +395,25 @@ impl Shard {
                     let mut handle_packet = |packet: &[u8], send_info: quiche::SendInfo| -> bool {
                         let immediate = deferred.len() == 0 && {
                             let cached = *quantum_now.get_or_insert_with(Instant::now);
-                            crate::connection::within_pacing_horizon(cached, send_info.at) || {
+                            crate::connection::within_pacing_horizon(
+                                cached,
+                                send_info.at,
+                                pacing_horizon,
+                            ) || {
                                 let fresh = Instant::now();
                                 quantum_now = Some(fresh);
-                                crate::connection::within_pacing_horizon(fresh, send_info.at)
+                                crate::connection::within_pacing_horizon(
+                                    fresh,
+                                    send_info.at,
+                                    pacing_horizon,
+                                )
                             }
                         };
                         if immediate {
                             true
                         } else {
                             deferred.schedule(packet, send_info);
-                            if !deferred.can_prefetch() {
+                            if !allow_deferred_prefetch || !deferred.can_prefetch(pacing_horizon) {
                                 pacing_blocked = true;
                             }
                             false
@@ -420,6 +446,7 @@ impl Shard {
                                 Err(e) => {
                                     error!(%e, "quiche send error");
                                     quic.close(false, 0x1, b"send error").ok();
+                                    deferred.discard();
                                     quiche_done = true;
                                     break;
                                 }
@@ -445,6 +472,7 @@ impl Shard {
                         Err(e) => {
                             error!(%e, "quiche send error");
                             quic.close(false, 0x1, b"send error").ok();
+                            client.deferred_send.discard();
                             quiche_done = true;
                             break;
                         }
@@ -473,6 +501,7 @@ impl Shard {
                     break;
                 }
                 let _ = uring.submit();
+                self.shared.record_uring_submit();
             }
 
             Self::reschedule(client, timers);
@@ -481,5 +510,128 @@ impl Shard {
         if batch_packets > 0 {
             uring.finish_quic_group(std_socket, metrics);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::SourceAdmissionLimiter;
+    use crate::connection::{
+        CONN_ID_LEN, ClientConnection, PACING_HORIZON, PacingTimer, ServerBufFactory,
+    };
+    use crate::datagram::DatagramHeader;
+    use crate::metrics::Metrics;
+    use crate::tunnel::ip::IpTunnel;
+    use crate::tunnel::resolver::ResolverBudget;
+    use crate::tunnel::tcp::PendingTcpTunnel;
+    use crate::tunnel::udp::{EarlyUdpBudget, PendingUdpTunnel};
+    use quiche::test_utils::Pipe;
+
+    fn established_client() -> (Pipe<ServerBufFactory>, ClientConnection) {
+        let dir = crate::test_support::TempDir::new("shard-output-pacing");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        config.set_application_protos(&[b"h3"]).unwrap();
+        config.verify_peer(false);
+        config.enable_dgram(true, 8, 8);
+
+        let mut pipe = Pipe::<ServerBufFactory>::with_config_and_buf(&mut config).unwrap();
+        pipe.handshake().unwrap();
+
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let mut dummy_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        let dummy_id = [0xbb; CONN_ID_LEN];
+        let dummy_quic = quiche::connect_with_buffer_factory(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&dummy_id),
+            local,
+            peer,
+            &mut dummy_cfg,
+        )
+        .unwrap();
+        let quic = std::mem::replace(&mut pipe.server, dummy_quic);
+        let metrics = Metrics::new(false)
+            .register_listener(local, "http3", "none", 1, false, false)
+            .remove(0);
+        let client = ClientConnection::new(
+            quic,
+            0,
+            metrics,
+            SourceAdmissionLimiter::new(1)
+                .try_acquire(peer.ip())
+                .unwrap(),
+            [0xaa; CONN_ID_LEN],
+            ResolverBudget::default().connection(),
+        );
+        (pipe, client)
+    }
+
+    #[test]
+    fn pacing_predicates_cover_tcp_udp_ip_mixed_unauthenticated_and_closing() {
+        let (_pipe, mut client) = established_client();
+        let info = quiche::SendInfo {
+            from: "127.0.0.1:443".parse().unwrap(),
+            to: "127.0.0.1:50001".parse().unwrap(),
+            at: Instant::now() + Duration::from_millis(2),
+        };
+        client.deferred_send.schedule(b"pkt", info);
+
+        // No tunnels yet: not authenticated-active for extended pacing.
+        assert!(!client.is_authenticated_active());
+        assert!(!client.uses_precise_pacing());
+        assert_eq!(client.pacing_horizon(PacingTimer::Coarse), PACING_HORIZON);
+
+        // Pure TCP tunnel: precise wakeup enabled, multi-packet prefetch allowed,
+        // and coarse timer uses quiche's RTT-scaled release horizon.
+        client.streams.insert(0, PendingTcpTunnel::staging(0));
+        assert!(client.is_authenticated_active());
+        assert!(client.uses_precise_pacing());
+        assert!(!client.has_datagram_tunnels());
+        assert!(client.allows_deferred_prefetch());
+        assert_eq!(client.pacing_horizon(PacingTimer::Precise), PACING_HORIZON);
+        assert_eq!(
+            client.pacing_horizon(PacingTimer::Coarse),
+            client.quic.max_release_into_future()
+        );
+
+        // Unauthenticated connection never enables precise wakeup or widened horizon.
+        client.first_auth_deadline = Some(Instant::now() + Duration::from_secs(10));
+        assert!(!client.is_authenticated_active());
+        assert!(!client.uses_precise_pacing());
+        assert_eq!(client.pacing_horizon(PacingTimer::Coarse), PACING_HORIZON);
+        client.first_auth_deadline = None;
+
+        // Mixed TCP + UDP: precise timer stays enabled, but multi-packet prefetch
+        // is disabled so datagrams do not queue behind prefetched TCP bursts.
+        client.streams.insert(
+            4,
+            PendingUdpTunnel::new(DatagramHeader::new(4).unwrap(), EarlyUdpBudget::default()),
+        );
+        assert!(client.uses_precise_pacing());
+        assert!(client.has_datagram_tunnels());
+        assert!(!client.allows_deferred_prefetch());
+
+        // CONNECT-IP only: also gets precise wakeup and single-packet pacing boundary.
+        client.streams.remove::<PendingTcpTunnel>(&0);
+        client.streams.remove::<PendingUdpTunnel>(&4);
+        client.streams.insert(8, IpTunnel::new(8));
+        assert!(client.uses_precise_pacing());
+        assert!(client.has_datagram_tunnels());
+        assert!(!client.allows_deferred_prefetch());
+
+        // Closing/draining connections drop precise pacing and discard deferred packets.
+        client.quic.close(false, 0x0, b"closing").unwrap();
+        assert!(!client.is_authenticated_active());
+        assert!(!client.uses_precise_pacing());
+        assert_eq!(client.pacing_horizon(PacingTimer::Coarse), PACING_HORIZON);
     }
 }
