@@ -552,7 +552,7 @@ impl Server {
             closed_quic_sent_packets: AtomicU64::new(0),
             closed_quic_lost_packets: AtomicU64::new(0),
             closed_startup_bandwidth_plateau: AtomicU64::new(0),
-            uring_submits: AtomicU64::new(0),
+            uring_quic_send_submits: AtomicU64::new(0),
             forward_tx,
             forward_slots,
             tun_tx,
@@ -1219,7 +1219,7 @@ struct Shared {
     closed_quic_sent_packets: AtomicU64,
     closed_quic_lost_packets: AtomicU64,
     closed_startup_bandwidth_plateau: AtomicU64,
-    uring_submits: AtomicU64,
+    uring_quic_send_submits: AtomicU64,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
@@ -1318,8 +1318,8 @@ impl Shared {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn record_uring_submit(&self) {
-        self.uring_submits.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn record_uring_quic_send_submit(&self) {
+        self.uring_quic_send_submits.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_closed_connection_stats(&self, quic: &crate::connection::ServerQuic) {
@@ -1400,7 +1400,7 @@ impl ServerRuntimeHandle {
             .load(Ordering::Acquire)
     }
 
-    pub fn uring_submits(&self) -> u64 {
-        self.shared.uring_submits.load(Ordering::Relaxed)
+    pub fn uring_quic_send_submits(&self) -> u64 {
+        self.shared.uring_quic_send_submits.load(Ordering::Acquire)
     }
 }

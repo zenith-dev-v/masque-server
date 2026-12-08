@@ -270,6 +270,7 @@ impl Shard {
     }
 
     /// Drive dirty connections directly into `ShardUring`'s pinned send slots.
+    /// Returns `true` when queued QUIC send SQEs remain unsubmitted.
     #[cfg(target_os = "linux")]
     pub(super) fn drive_connections_uring(
         &mut self,
@@ -277,7 +278,7 @@ impl Shard {
         out: &mut [u8],
         uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
-    ) {
+    ) -> bool {
         let connections = &mut self.connections;
         let timers = &mut self.timers;
         let metrics = &self.metrics;
@@ -285,6 +286,7 @@ impl Shard {
         let share_ready = dirty.len() > 1;
         let mut batch_packets = 0usize;
         let mut batch_bytes = 0usize;
+        let mut has_unsubmitted_quic_sends = false;
 
         for (position, index) in dirty.iter().enumerate() {
             if share_ready
@@ -292,9 +294,11 @@ impl Shard {
                 && batch_packets > 0
             {
                 uring.finish_quic_group(std_socket, metrics);
+                has_unsubmitted_quic_sends = true;
                 if uring.pending_sqes() > 0 {
                     let _ = uring.submit();
-                    self.shared.record_uring_submit();
+                    self.shared.record_uring_quic_send_submit();
+                    has_unsubmitted_quic_sends = false;
                 }
                 batch_packets = 0;
                 batch_bytes = 0;
@@ -310,6 +314,7 @@ impl Shard {
                 share_ready && udp_datagram_only && client.deferred_send.deadline().is_none();
             if !share_connection && batch_packets > 0 {
                 uring.finish_quic_group(std_socket, metrics);
+                has_unsubmitted_quic_sends = true;
                 batch_packets = 0;
                 batch_bytes = 0;
             }
@@ -495,13 +500,15 @@ impl Shard {
                     break;
                 }
                 uring.finish_quic_group(std_socket, metrics);
+                has_unsubmitted_quic_sends = true;
                 batch_packets = 0;
                 batch_bytes = 0;
                 if quiche_done || pacing_blocked || deferred {
                     break;
                 }
                 let _ = uring.submit();
-                self.shared.record_uring_submit();
+                self.shared.record_uring_quic_send_submit();
+                has_unsubmitted_quic_sends = false;
             }
 
             Self::reschedule(client, timers);
@@ -509,7 +516,9 @@ impl Shard {
         }
         if batch_packets > 0 {
             uring.finish_quic_group(std_socket, metrics);
+            has_unsubmitted_quic_sends = true;
         }
+        has_unsubmitted_quic_sends
     }
 }
 

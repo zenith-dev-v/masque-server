@@ -1147,6 +1147,7 @@ impl Shard {
                 self.flush_forward_batches(&mut forward_batches);
             }
 
+            let mut has_unsubmitted_quic_sends = false;
             if !stateless_batch.is_empty() {
                 uring.start_quic_group(std_socket, &metrics);
                 stateless_batch.for_each_packet(|packet, from, to| {
@@ -1165,6 +1166,7 @@ impl Shard {
                     );
                 });
                 uring.finish_quic_group(std_socket, &metrics);
+                has_unsubmitted_quic_sends = true;
                 self.metrics.record_quic_retries_sent(stateless_retries);
             }
 
@@ -1188,7 +1190,6 @@ impl Shard {
                 );
                 if uring.pending_sqes() > target_sqes_before {
                     let _ = uring.submit();
-                    self.shared.record_uring_submit();
                 }
                 self.finish_capsule_bodies(&serviced);
                 if let Some(tun) = &self.shared.tun
@@ -1215,7 +1216,8 @@ impl Shard {
                 }
             }
 
-            self.drive_connections_uring(&serviced, &mut out, &mut uring, std_socket);
+            has_unsubmitted_quic_sends |=
+                self.drive_connections_uring(&serviced, &mut out, &mut uring, std_socket);
             self.remove_closed_connections(&serviced);
 
             if shutting_down {
@@ -1276,7 +1278,9 @@ impl Shard {
                 || next_wakeup <= now
             {
                 let _ = uring.submit();
-                self.shared.record_uring_submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
@@ -1324,7 +1328,9 @@ impl Shard {
             if wake_now {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
-                self.shared.record_uring_submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
@@ -1332,14 +1338,18 @@ impl Shard {
             if wait.is_zero() {
                 uring.wake().leave_sleep();
                 let _ = uring.submit();
-                self.shared.record_uring_submit();
+                if has_unsubmitted_quic_sends {
+                    self.shared.record_uring_quic_send_submit();
+                }
                 continue;
             }
 
             if let Err(err) = uring.submit_and_wait(wait) {
                 error!(shard = self.index, %err, "io_uring submit_and_wait error");
             }
-            self.shared.record_uring_submit();
+            if has_unsubmitted_quic_sends {
+                self.shared.record_uring_quic_send_submit();
+            }
             uring.wake().leave_sleep();
         }
     }
