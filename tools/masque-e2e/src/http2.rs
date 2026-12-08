@@ -67,9 +67,8 @@ impl Connection {
             .with_context(|| format!("connect HTTP/2 TCP socket to {peer}"))?;
         tcp.set_nodelay(true)?;
 
-        let mut connector =
-            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls_client())
-                .context("create HTTP/2 TLS connector")?;
+        let mut connector = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
+            .context("create HTTP/2 TLS connector")?;
         let verify_server = std::env::var_os("MASQUE_BENCH_CA_CERT");
         let verify_tls = crate::benchmark_verify_tls()?;
         let server_name = if let Some(ca_file) = verify_server {

@@ -3591,3 +3591,83 @@ fn ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate() 
         client.flush().unwrap();
     }
 }
+
+#[test]
+fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
+    use boring::ssl::{
+        SslContextBuilder, SslFiletype, SslInfoCallbackMode, SslMethod, SslVerifyMode,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct NegotiatedGroup {
+        name: Option<&'static str>,
+        used_hrr: bool,
+    }
+
+    let fixture = fixture_with_retry("pq-kex", QuicRetryMode::Always);
+    let timeout = Duration::from_secs(5);
+
+    for (curves, expected_group) in [(None, "X25519MLKEM768"), (Some("X25519"), "X25519")] {
+        let negotiated: Arc<Mutex<Option<NegotiatedGroup>>> = Arc::new(Mutex::new(None));
+        let mut tls = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        tls.set_verify(SslVerifyMode::NONE);
+        tls.set_certificate_chain_file(&fixture.client_cert)
+            .unwrap();
+        tls.set_private_key_file(&fixture.client_key, SslFiletype::PEM)
+            .unwrap();
+        if let Some(curves) = curves {
+            tls.set_curves_list(curves).unwrap();
+        }
+        tls.set_info_callback({
+            let negotiated = Arc::clone(&negotiated);
+            move |ssl, mode, _| {
+                if mode == SslInfoCallbackMode::HANDSHAKE_DONE {
+                    *negotiated.lock().unwrap() = Some(NegotiatedGroup {
+                        name: ssl.curve_name(),
+                        used_hrr: ssl.used_hello_retry_request(),
+                    });
+                }
+            }
+        });
+
+        let mut config =
+            quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls).unwrap();
+        config
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        config.set_max_idle_timeout(10_000);
+        config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
+        config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
+        config.set_initial_max_data(1_048_576);
+        config.set_initial_max_streams_bidi(16);
+        config.set_initial_max_streams_uni(16);
+        config.set_initial_max_stream_data_bidi_local(262_144);
+        config.set_initial_max_stream_data_uni(262_144);
+
+        let mut client = Client::connect_with_config(
+            fixture.peer,
+            Ipv4Addr::LOCALHOST.into(),
+            "masque.example",
+            config,
+            None,
+        )
+        .unwrap();
+        client.handshake(timeout).unwrap();
+        let outcome = negotiated
+            .lock()
+            .unwrap()
+            .take()
+            .expect("TLS info callback must record completed handshake group");
+        assert_eq!(outcome.name, Some(expected_group));
+        assert!(
+            !outcome.used_hrr,
+            "expected key share match without HelloRetryRequest for {expected_group}"
+        );
+
+        client.init_h3().unwrap();
+        let stream = client.send_connect_ip("connect-ip").unwrap();
+        assert_eq!(client.response_status(stream, timeout).unwrap(), 200);
+        client.quic.close(true, 0, b"").unwrap();
+        client.flush().unwrap();
+    }
+}

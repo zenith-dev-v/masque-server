@@ -110,7 +110,7 @@ pub(crate) fn run(server: &str, url: &str) -> Result<()> {
     // Client::connect enables certificate verification when this is set.
     let ca = std::env::var_os("MASQUE_BENCH_CA_CERT")
         .context("MASQUE_BENCH_CA_CERT is required for the HTTPS download benchmark")?;
-    let mut connector = SslConnector::builder(SslMethod::tls_client())?;
+    let mut connector = SslConnector::builder(SslMethod::tls())?;
     connector.set_ca_file(ca)?;
     connector.set_alpn_protos(b"\x08http/1.1")?;
     let connector = connector.build();

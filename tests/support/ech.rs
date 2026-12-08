@@ -30,7 +30,7 @@ pub fn certificate(key: &PKey<Private>, template: &X509, include_public_name: bo
         names.dns(OUTER_NAME);
     }
     let extension = names.build(&builder.x509v3_context(None, None)).unwrap();
-    builder.append_extension(extension).unwrap();
+    builder.append_extension(&extension).unwrap();
     builder
         .sign(key, boring::hash::MessageDigest::sha256())
         .unwrap();

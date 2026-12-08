@@ -10,8 +10,8 @@ cargo-fuzz = true
 [dependencies]
 anyhow = "1"
 base64 = "0.22.1"
-boring = "4.3"
-boring-sys = "4.3"
+boring = "5.6"
+boring-sys = "5.6"
 foreign-types = "0.5"
 libfuzzer-sys = "0.4.13"
 masque-server = { path = ".." }
