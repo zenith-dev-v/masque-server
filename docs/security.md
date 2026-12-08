@@ -214,6 +214,12 @@ they are accepted only after the peer's Finished message. Session resumption
 still works, but a ticket issued by this server never authorizes 0-RTT. The H3
 application gate independently rejects an Early Data state as defense in depth.
 
+Through BoringSSL 5.x, both HTTP/3 and HTTP/2 listeners offer the hybrid
+post-quantum key agreement `X25519MLKEM768` by default in TLS 1.3 and fall back
+automatically to classical groups (`X25519`, `P-256`, `P-384`) for peers that
+do not support it. ECH HPKE keys and endpoint certificates remain classical
+(`X25519` and ECDSA/RSA).
+
 The right server certificate depends on the authentication mode, because the
 two modes establish server identity in completely different ways.
 

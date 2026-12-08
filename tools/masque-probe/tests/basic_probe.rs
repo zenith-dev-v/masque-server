@@ -60,7 +60,7 @@ impl TempTls {
                 .ip(ip)
                 .build(&certificate.x509v3_context(None, None))
                 .unwrap();
-            certificate.append_extension(extension).unwrap();
+            certificate.append_extension(&extension).unwrap();
         }
         certificate
             .sign(&key_pair, MessageDigest::sha256())

@@ -212,7 +212,7 @@ async fn connect_h2_with_identity_and_peer(
     Vec<u8>,
     Vec<Vec<u8>>,
 ) {
-    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_verify(SslVerifyMode::NONE);
     connector.set_alpn_protos(b"\x02h2").unwrap();
     if let Some((cert, key)) = identity {
@@ -1120,7 +1120,7 @@ async fn http2_tls_identity_reloads_without_dropping_existing_connections() {
     let (server_addr, server_task) = spawn_reloadable_http2_config(config, config_path).await;
 
     let session_der = Arc::new(Mutex::new(None));
-    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_verify(SslVerifyMode::NONE);
     connector.set_alpn_protos(b"\x02h2").unwrap();
     connector.set_session_cache_mode(SslSessionCacheMode::CLIENT);
@@ -1454,7 +1454,7 @@ async fn ech_http2_connect_ip_and_plain_tls_share_a_listener() {
     });
     let (addr, server) = spawn_http2_config(config).await;
     for offer_ech in [true, false] {
-        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
         connector.set_alpn_protos(b"\x02h2").unwrap();
         connector.cert_store_mut().add_cert(cert.clone()).unwrap();
         let accepted = offer_ech.then(|| ech::configure_client(&mut connector, &list));
@@ -1577,4 +1577,37 @@ async fn tcp_proxy_status_requires_opt_in_and_authentication() {
         driver.abort();
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn http2_negotiates_x25519mlkem768_and_falls_back_to_x25519() {
+    let files = TestFiles::new();
+    let (addr, server) = spawn_http2_server(&files).await;
+
+    for (curves, expected_group) in [(None, "X25519MLKEM768"), (Some("X25519"), "X25519")] {
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        if let Some(curves) = curves {
+            connector.set_curves_list(curves).unwrap();
+        }
+        let tls = tokio_boring::connect(
+            connector.build().configure().unwrap(),
+            "localhost",
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tls.ssl().curve_name(), Some(expected_group));
+        assert!(
+            !tls.ssl().used_hello_retry_request(),
+            "expected key share match without HelloRetryRequest for {expected_group}"
+        );
+        let (client, connection) = h2::client::handshake(tls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        drop(client.ready().await.unwrap());
+        driver.abort();
+    }
+
+    server.abort();
 }
