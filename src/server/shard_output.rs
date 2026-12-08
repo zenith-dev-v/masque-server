@@ -116,6 +116,10 @@ impl Shard {
             }
             client.flush_capsule_output();
             let pacing_horizon = client.pacing_horizon(pacing_timer);
+            if client.is_authenticated_active() {
+                self.shared
+                    .record_pacing_horizon(pacing_timer, pacing_horizon);
+            }
             let allow_deferred_prefetch = client.allows_deferred_prefetch();
 
             // Drain up to a bounded batch of pacing-ready packets per iteration
@@ -562,9 +566,12 @@ mod tests {
     use crate::tunnel::resolver::ResolverBudget;
     use crate::tunnel::tcp::PendingTcpTunnel;
     use crate::tunnel::udp::{EarlyUdpBudget, PendingUdpTunnel};
-    use quiche::test_utils::Pipe;
+    use quiche::test_utils::{Pipe, emit_flight, process_flight};
 
-    fn established_client() -> (Pipe<ServerBufFactory>, ClientConnection) {
+    fn established_client_with_rtt(
+        one_way_delay: Option<Duration>,
+        cc_algorithm: Option<&str>,
+    ) -> (Pipe<ServerBufFactory>, ClientConnection) {
         let dir = crate::test_support::TempDir::new("shard-output-pacing");
         let (cert, key, _) =
             crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
@@ -578,9 +585,25 @@ mod tests {
         config.set_application_protos(&[b"h3"]).unwrap();
         config.verify_peer(false);
         config.enable_dgram(true, 8, 8);
+        if let Some(cc) = cc_algorithm {
+            config.set_cc_algorithm_name(cc).unwrap();
+        }
 
         let mut pipe = Pipe::<ServerBufFactory>::with_config_and_buf(&mut config).unwrap();
-        pipe.handshake().unwrap();
+        if let Some(delay) = one_way_delay {
+            while !pipe.client.is_established() || !pipe.server.is_established() {
+                let c2s = emit_flight(&mut pipe.client).unwrap();
+                std::thread::sleep(delay);
+                process_flight(&mut pipe.server, c2s).unwrap();
+
+                let s2c = emit_flight(&mut pipe.server).unwrap();
+                std::thread::sleep(delay);
+                process_flight(&mut pipe.client, s2c).unwrap();
+            }
+            pipe.advance().unwrap();
+        } else {
+            pipe.handshake().unwrap();
+        }
 
         let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
@@ -609,6 +632,10 @@ mod tests {
             ResolverBudget::default().connection(),
         );
         (pipe, client)
+    }
+
+    fn established_client() -> (Pipe<ServerBufFactory>, ClientConnection) {
+        established_client_with_rtt(None, None)
     }
 
     #[test]
@@ -694,5 +721,149 @@ mod tests {
                 MAX_URING_UDP_GSO_SEGMENTS * 1350
             );
         }
+    }
+
+    #[tokio::test]
+    async fn drive_connections_uses_widened_coarse_horizon_at_high_rtt() {
+        let dir = crate::test_support::TempDir::new("shard-output-coarse-horizon");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = crate::config::ServerConfig::default();
+        config.tls.cert_path = cert;
+        config.tls.key_path = key;
+        config.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+        config.listeners[0].shards = 1;
+        config.listeners[0].auth.enabled = false;
+        config.ip_proxy.enabled = false;
+        config.quic.enable_io_uring = false;
+        config.quic.enable_udp_gso = false;
+        config.quic.cc_algorithm = "bbr2".into();
+
+        let mut server = crate::server::Server::bind(config).await.unwrap();
+        let shard_addr = server.listen_addrs()[0];
+        let shard = &mut server.shards[0];
+
+        let peer_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_rx
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let peer_addr = peer_rx.local_addr().unwrap();
+
+        let (_pipe, mut client) =
+            established_client_with_rtt(Some(Duration::from_millis(60)), Some("bbr2"));
+        assert_eq!(
+            client.quic.max_release_into_future(),
+            Duration::from_millis(5),
+            "expected ~120ms handshake RTT to clamp quiche pacing horizon to 5ms"
+        );
+        client.streams.insert(0, PendingTcpTunnel::staging(0));
+        client.streams.insert(
+            4,
+            PendingUdpTunnel::new(DatagramHeader::new(4).unwrap(), EarlyUdpBudget::default()),
+        );
+        shard.connections.insert(1, client);
+
+        let schedule_pair = |client: &mut ClientConnection| {
+            client.deferred_send.discard();
+            let now = Instant::now();
+            client.deferred_send.schedule(
+                b"due-now",
+                quiche::SendInfo {
+                    from: shard_addr,
+                    to: peer_addr,
+                    at: now,
+                },
+            );
+            client.deferred_send.schedule(
+                b"at-3ms",
+                quiche::SendInfo {
+                    from: shard_addr,
+                    to: peer_addr,
+                    at: now + Duration::from_millis(3),
+                },
+            );
+        };
+        let recv_udp = |rx: &std::net::UdpSocket, expected: usize| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            rx.set_nonblocking(false).unwrap();
+            rx.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            for _ in 0..expected {
+                if let Ok((len, _)) = rx.recv_from(&mut buf) {
+                    out.push(buf[..len].to_vec());
+                } else {
+                    break;
+                }
+            }
+            rx.set_nonblocking(true).unwrap();
+            while let Ok((len, _)) = rx.recv_from(&mut buf) {
+                out.push(buf[..len].to_vec());
+            }
+            out
+        };
+
+        let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+        let mut batch = SendPacketBatch::new();
+
+        // Precise timer keeps a strict 1 ms pacing horizon: 3 ms packet stays deferred.
+        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        shard
+            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Precise)
+            .await;
+        assert_eq!(recv_udp(&peer_rx, 1), vec![b"due-now".to_vec()]);
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
+        assert_eq!(
+            shard
+                .shared
+                .max_precise_pacing_horizon_us
+                .load(Ordering::Acquire),
+            1_000
+        );
+
+        // Coarse timer on mixed TCP+UDP widens horizon to 5 ms and releases the 3 ms packet.
+        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        shard
+            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .await;
+        assert_eq!(
+            recv_udp(&peer_rx, 2),
+            vec![b"due-now".to_vec(), b"at-3ms".to_vec()]
+        );
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 0);
+        assert_eq!(
+            shard
+                .shared
+                .max_coarse_pacing_horizon_us
+                .load(Ordering::Acquire),
+            5_000
+        );
+
+        // Coarse timer on pure TCP also uses the widened 5 ms horizon.
+        shard
+            .connections
+            .get_mut(&1)
+            .unwrap()
+            .streams
+            .remove::<PendingUdpTunnel>(&4);
+        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        shard
+            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .await;
+        assert_eq!(
+            recv_udp(&peer_rx, 2),
+            vec![b"due-now".to_vec(), b"at-3ms".to_vec()]
+        );
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 0);
+
+        // Unauthenticated connections never widen past the 1 ms pacing horizon.
+        shard.connections.get_mut(&1).unwrap().first_auth_deadline =
+            Some(Instant::now() + Duration::from_secs(10));
+        schedule_pair(shard.connections.get_mut(&1).unwrap());
+        shard
+            .drive_connections(&[1], &mut out, &mut batch, PacingTimer::Coarse)
+            .await;
+        assert_eq!(recv_udp(&peer_rx, 1), vec![b"due-now".to_vec()]);
+        assert_eq!(shard.connections.get(&1).unwrap().deferred_send.len(), 1);
     }
 }

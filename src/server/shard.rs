@@ -488,8 +488,10 @@ impl Shard {
                 Event::AuthDone(None) => {}
                 Event::Timeout => {
                     if is_pacing_wakeup {
+                        let overshoot = Instant::now().saturating_duration_since(next_wakeup);
                         self.shared.record_pacing_sleep(
                             precise_wakeup && deadline_timer.has_precise_timer(),
+                            overshoot,
                         );
                     }
                 }

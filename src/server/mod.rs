@@ -548,6 +548,10 @@ impl Server {
             started_shards: AtomicUsize::new(0),
             pacing_sleeps: AtomicU64::new(0),
             precise_pacing_sleeps: AtomicU64::new(0),
+            pacing_wakeup_overshoot_us_total: AtomicU64::new(0),
+            pacing_wakeup_overshoot_us_max: AtomicU64::new(0),
+            max_precise_pacing_horizon_us: AtomicU64::new(0),
+            max_coarse_pacing_horizon_us: AtomicU64::new(0),
             closed_connections_observed: AtomicU64::new(0),
             closed_quic_sent_packets: AtomicU64::new(0),
             closed_quic_lost_packets: AtomicU64::new(0),
@@ -1223,6 +1227,10 @@ struct Shared {
     started_shards: AtomicUsize,
     pacing_sleeps: AtomicU64,
     precise_pacing_sleeps: AtomicU64,
+    pacing_wakeup_overshoot_us_total: AtomicU64,
+    pacing_wakeup_overshoot_us_max: AtomicU64,
+    max_precise_pacing_horizon_us: AtomicU64,
+    max_coarse_pacing_horizon_us: AtomicU64,
     closed_connections_observed: AtomicU64,
     closed_quic_sent_packets: AtomicU64,
     closed_quic_lost_packets: AtomicU64,
@@ -1326,10 +1334,30 @@ impl Shared {
         self.started_shards.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn record_pacing_sleep(&self, precise: bool) {
+    pub(super) fn record_pacing_sleep(&self, precise: bool, overshoot: Duration) {
         self.pacing_sleeps.fetch_add(1, Ordering::Relaxed);
         if precise {
             self.precise_pacing_sleeps.fetch_add(1, Ordering::Relaxed);
+        }
+        let overshoot_us = overshoot.as_micros().min(u64::MAX as u128) as u64;
+        self.pacing_wakeup_overshoot_us_total
+            .fetch_add(overshoot_us, Ordering::Relaxed);
+        self.pacing_wakeup_overshoot_us_max
+            .fetch_max(overshoot_us, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_pacing_horizon(
+        &self,
+        timer: crate::connection::PacingTimer,
+        horizon: Duration,
+    ) {
+        let micros = horizon.as_micros().min(u64::MAX as u128) as u64;
+        let slot = match timer {
+            crate::connection::PacingTimer::Precise => &self.max_precise_pacing_horizon_us,
+            crate::connection::PacingTimer::Coarse => &self.max_coarse_pacing_horizon_us,
+        };
+        if micros > slot.load(Ordering::Relaxed) {
+            slot.fetch_max(micros, Ordering::Release);
         }
     }
 
@@ -1427,6 +1455,34 @@ impl ServerRuntimeHandle {
 
     pub fn precise_pacing_sleeps(&self) -> u64 {
         self.shared.precise_pacing_sleeps.load(Ordering::Relaxed)
+    }
+
+    pub fn pacing_wakeup_overshoot_us_total(&self) -> u64 {
+        self.shared
+            .pacing_wakeup_overshoot_us_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn pacing_wakeup_overshoot_us_max(&self) -> u64 {
+        self.shared
+            .pacing_wakeup_overshoot_us_max
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn max_precise_pacing_horizon(&self) -> Duration {
+        Duration::from_micros(
+            self.shared
+                .max_precise_pacing_horizon_us
+                .load(Ordering::Acquire),
+        )
+    }
+
+    pub fn max_coarse_pacing_horizon(&self) -> Duration {
+        Duration::from_micros(
+            self.shared
+                .max_coarse_pacing_horizon_us
+                .load(Ordering::Acquire),
+        )
     }
 
     pub fn closed_connections_observed(&self) -> u64 {
