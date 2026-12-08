@@ -26,7 +26,7 @@ http = "1"
 masque-wire = { path = "../../crates/masque-wire" }
 quiche = "0.30.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
 tokio-boring = "4.19"
 zeroize = "1"

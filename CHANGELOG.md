@@ -16,6 +16,11 @@ pre-1.0.
 - Restore larger QUIC send batches for unshared connections while preserving
   the burst limit for interactive UDP datagrams on Linux io_uring.
 
+### Security
+
+- Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
+
 ## 0.1.5 - 2026-12-04
 
 ### Added
