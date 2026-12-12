@@ -211,6 +211,10 @@ super-packet correctly.
 
 ## Local benchmark
 
+The [Linux comparison with v0.1.7](performance-v0.1.7-comparison.md)
+covers HTTP/2 and HTTP/3 forwarding, real TUN devices, GSO, concurrency,
+mixed traffic and a simulated 150 ms RTT.
+
 The HTTP/3 client retries temporarily blocked request headers within a
 ten-second deadline and stops if the connection closes. Time spent waiting
 for QUIC capacity is included in the reported CONNECT setup interval.
