@@ -7,6 +7,21 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.8 - 2026-12-12
+
+### Fixed
+
+- Keep HTTP/3 connections responsive when the Tokio event loop encounters
+  TUN write backpressure. The server drops unsent packets from the batch
+  to avoid blocking the shard or replaying packets already written.
+- Release oversized HTTP/2 CONNECT-UDP staging buffers after bursts of
+  small datagrams. Each drained stream retains at most 256 descriptors.
+
+### Changed
+
+- Frame forwarded HTTP/3 CONNECT-IP datagrams once and reuse the buffer
+  when passing the packet to QUIC.
+
 ## 0.1.7 - 2026-12-08
 
 ### Added
