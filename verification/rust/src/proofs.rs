@@ -570,3 +570,76 @@ fn uring_teardown_retains_kernel_owned_storage() {
     );
     kani::cover!(!can_reclaim, "kernel ownership is still possible");
 }
+
+#[path = "../../../src/tun/write.rs"]
+mod tun_write;
+#[allow(dead_code)]
+#[path = "../../../src/server/http2/udp/stage.rs"]
+mod udp_stage;
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn tun_batch_consumed_once() {
+    use std::io::ErrorKind;
+    use tun_write::*;
+    let (count, bytes, blocked, failure): (usize, usize, bool, bool) = kani::any();
+    kani::assume(count <= 64);
+    let mut used = count;
+    let mut called = false;
+    let outcome = write_once(&mut used, |n| {
+        assert_eq!(count, n);
+        called = true;
+        classify_nonblocking_write_result(if failure {
+            Err(ErrorKind::BrokenPipe.into())
+        } else if blocked {
+            Err(ErrorKind::WouldBlock.into())
+        } else {
+            Ok(bytes)
+        })
+    });
+    assert_eq!(called, count != 0);
+    assert_eq!(used, 0);
+    assert_eq!(
+        write_once(&mut used, |_| unreachable!()).unwrap(),
+        TunWriteOutcome::Written(0)
+    );
+    if count == 0 {
+        assert_eq!(outcome.unwrap(), TunWriteOutcome::Written(0));
+    } else if failure {
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    } else if blocked {
+        assert_eq!(outcome.unwrap(), TunWriteOutcome::Backpressured(0));
+    } else {
+        assert_eq!(outcome.unwrap(), TunWriteOutcome::Written(bytes));
+    }
+    let partial = finish_nonblocking_write_batch(bytes, blocked);
+    assert_eq!(partial.written_bytes(), bytes);
+    assert_eq!(
+        matches!(partial, TunWriteOutcome::Backpressured(_)),
+        blocked
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn udp_stage_retention() {
+    use udp_stage::*;
+    let capacity: usize = kani::any();
+    kani::assume((1..=8192).contains(&capacity));
+    let mut stage = Vec::with_capacity(capacity);
+    stage.push(if kani::any() {
+        StagedDatagram::Chunk { start: 0, end: 1 }
+    } else {
+        StagedDatagram::Owned {
+            data: vec![0],
+            offset: 0,
+        }
+    });
+    let before = stage.capacity();
+    recycle_stage(&mut stage);
+    assert!(stage.is_empty());
+    assert!(stage.capacity() <= RETAINED_DATAGRAMS);
+    if before <= RETAINED_DATAGRAMS {
+        assert_eq!(stage.capacity(), before);
+    }
+}

@@ -542,3 +542,27 @@ fn production_stream_association() {
         }
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(12)]
+fn production_forwarded_ip_frame() {
+    let id: u64 = kani::any();
+    let bytes: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let header = DatagramHeader::new(id);
+    if id > varint::MAX_VALUE || id % 4 != 0 {
+        assert!(header.is_err());
+        return;
+    }
+    let header = header.unwrap();
+    let packet = &bytes[..len];
+    let wire = header.encode(packet);
+    assert_eq!(wire.len(), header.len() + len);
+    assert_eq!(wire.strip_prefix(header.as_bytes()), Some(packet));
+    let decoded = decode_ref(&wire).unwrap();
+    assert_eq!(decoded.stream_id, id);
+    assert_eq!(decoded.context_id, 0);
+    assert_eq!(decoded.payload, packet);
+}

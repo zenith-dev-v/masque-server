@@ -14,6 +14,20 @@ case "${MASQUE_IP_BENCH_TUN_OFFLOAD:-1}" in
     1) tun_offload=true ;;
     *) echo 'MASQUE_IP_BENCH_TUN_OFFLOAD must be 0 or 1' >&2; exit 2 ;;
 esac
+case "${MASQUE_BENCH_TRANSPORT:-http3}" in
+    http3|http2) transport="${MASQUE_BENCH_TRANSPORT:-http3}" ;;
+    *) echo 'MASQUE_BENCH_TRANSPORT must be http3 or http2' >&2; exit 2 ;;
+esac
+case "${MASQUE_BENCH_QUIC_GSO:-0}" in
+    0) quic_gso=false ;;
+    1) quic_gso=true ;;
+    *) echo 'MASQUE_BENCH_QUIC_GSO must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${MASQUE_BENCH_IO_URING:-1}" in
+    0) uring=false ;;
+    1) uring=true ;;
+    *) echo 'MASQUE_BENCH_IO_URING must be 0 or 1' >&2; exit 2 ;;
+esac
 bin="${MASQUE_BENCH_BIN_DIR:-target/release}"
 client="${MASQUE_IP_BENCH_CLIENT_BIN:-$bin/masque-e2e}"
 server="$bin/masque-server"
@@ -48,7 +62,8 @@ cert_path = "$tmp/certs/server.crt"
 key_path = "$tmp/certs/server.key"
 
 [quic]
-enable_udp_gso = false
+enable_udp_gso = $quic_gso
+enable_io_uring = $uring
 
 [ip_proxy]
 enabled = true
@@ -56,6 +71,7 @@ tun_offload = $tun_offload
 
 [[listeners]]
 listen_addr = "127.0.0.1:4433"
+transport = "$transport"
 shards = 1
 
 [listeners.auth]
@@ -73,8 +89,8 @@ for ((attempt=0; attempt<100; attempt++)); do
     sleep 0.05
 done
 [ -s "$tmp/server.pid" ] || { echo 'server start timed out' >&2; exit 1; }
-printf 'IP_BENCH_CONFIG tun_offload_requested=%s\n' "$tun_offload"
-MASQUE_IP_BENCH=1 MASQUE_SERVER_ADDR=127.0.0.1:4433 ECHO_SERVER_ADDR=198.18.0.1:9999 \
+printf 'IP_BENCH_CONFIG tun_offload_requested=%s transport=%s quic_gso_requested=%s io_uring_requested=%s\n' "$tun_offload" "$transport" "$quic_gso" "$uring"
+MASQUE_IP_BENCH=1 MASQUE_BENCH_TRANSPORT="$transport" MASQUE_SERVER_ADDR=127.0.0.1:4433 ECHO_SERVER_ADDR=198.18.0.1:9999 \
     RUST_LOG=warn "$client"
 python3 - "$tmp/server.log" <<'PY'
 import re

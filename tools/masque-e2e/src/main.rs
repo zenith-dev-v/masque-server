@@ -211,11 +211,11 @@ fn dispatch_env(server_addr: &str, echo_addr: &str, transport: BenchTransport) -
     }
 
     if std::env::var_os("MASQUE_IP_BENCH").is_some() {
-        if transport != BenchTransport::Http3 {
-            error!("CONNECT-IP benchmark currently requires HTTP/3");
-            std::process::exit(2);
-        }
-        if let Err(error) = benchmark_connect_ip(server_addr, echo_addr) {
+        let result = match transport {
+            BenchTransport::Http3 => benchmark_connect_ip(server_addr, echo_addr),
+            BenchTransport::Http2 => http2::benchmark_ip(server_addr, echo_addr),
+        };
+        if let Err(error) = result {
             error!(%error, "CONNECT-IP benchmark failed");
             std::process::exit(1);
         }

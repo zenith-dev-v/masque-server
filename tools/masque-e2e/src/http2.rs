@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use masque_wire::capsule::decoder::{CapsuleDecoder, DecodeError};
 use masque_wire::capsule::{CapsuleFrame, encoder};
 
+use super::bench_ip::{IpEchoTarget, build_udp_in_ipv4, ip_echo_payload};
 use super::{
     HttpDownloadResponse, InFlight, RttHistogram, TcpDownloadResult, ThroughputStats,
     UdpBenchConfig, benchmark_direct_tcp_download, env_usize, median, print_udp_latency_result,
@@ -290,6 +291,7 @@ pub(super) fn test_tcp(server_addr: &str, echo_addr: &str) -> Result<()> {
 
 struct UdpTunnel {
     _connection: Arc<Connection>,
+    ip: Option<IpEchoTarget>,
     request_body: h2::SendStream<Bytes>,
     response_body: h2::RecvStream,
     decoder: CapsuleDecoder,
@@ -326,6 +328,7 @@ impl UdpTunnel {
         }
         Ok(Self {
             _connection: connection,
+            ip: None,
             request_body,
             response_body: response.into_body(),
             decoder: CapsuleDecoder::new(),
@@ -424,6 +427,15 @@ impl UdpTunnel {
         self.decode_chunk(&chunk, &mut payloads)?;
         let received_at = Instant::now();
         for payload in payloads {
+            let payload = match self.ip {
+                Some(target) => {
+                    let Some(udp) = ip_echo_payload(&payload, target) else {
+                        continue;
+                    };
+                    udp
+                }
+                None => payload.as_slice(),
+            };
             if payload.len() < 8 || (payload.len() > 8 && payload[8] != 0x5a) {
                 continue;
             }
@@ -541,7 +553,13 @@ impl UdpTunnel {
                 while sequences.len() < available {
                     payload[..8].copy_from_slice(&next_sequence.to_be_bytes());
                     let before = capsule_batch.len();
-                    encoder::encode_datagram_context_zero(&payload, &mut capsule_batch);
+                    if let Some(ip) = self.ip {
+                        let packet =
+                            build_udp_in_ipv4(ip.source, ip.destination, 12345, ip.port, &payload);
+                        encoder::encode_datagram_context_zero(&packet, &mut capsule_batch);
+                    } else {
+                        encoder::encode_datagram_context_zero(&payload, &mut capsule_batch);
+                    }
                     if before != 0 && capsule_batch.len() > UDP_CAPSULE_BATCH_BYTES {
                         capsule_batch.truncate(before);
                         break;
@@ -693,6 +711,84 @@ pub(super) fn test_udp(server_addr: &str, echo_addr: &str) -> Result<()> {
         let echoed = tunnel.recv_payload(CONNECT_TIMEOUT).await?;
         if echoed != payload {
             bail!("HTTP/2 CONNECT-UDP echo payload mismatch");
+        }
+        Ok(())
+    })
+}
+
+async fn open_ip(server_addr: &str, echo: std::net::SocketAddrV4) -> Result<UdpTunnel> {
+    let connection = Arc::new(Connection::connect(server_addr).await?);
+    let mut sender = connection.ready_sender().await?;
+    let mut request = Request::builder()
+        .method(Method::CONNECT)
+        .uri(format!("https://{server_addr}/.well-known/masque/ip/*/*/"))
+        .header("capsule-protocol", "?1")
+        .body(())?;
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("connect-ip"));
+    add_auth(&mut request)?;
+    let (response, request_body) = sender.send_request(request, false)?;
+    let response = response_with_timeout(response).await?;
+    anyhow::ensure!(
+        response.status() == StatusCode::OK,
+        "CONNECT-IP failed: {}",
+        response.status()
+    );
+    let mut response_body = response.into_body();
+    let mut decoder = CapsuleDecoder::new();
+    let source = 'setup: loop {
+        let data = response_body.data().await.context("missing IP setup")??;
+        response_body.flow_control().release_capacity(data.len())?;
+        let frames = match decoder.decode(&data) {
+            Ok(frames) => frames,
+            Err(DecodeError::Incomplete) => continue,
+            Err(error) => bail!("invalid CONNECT-IP setup: {error:?}"),
+        };
+        for frame in frames {
+            if let CapsuleFrame::AddressAssign(addresses) = frame {
+                for address in addresses {
+                    if let masque_wire::capsule::IpAddress::V4(source) = address.ip {
+                        break 'setup source;
+                    }
+                }
+                bail!("CONNECT-IP did not assign IPv4");
+            }
+        }
+    };
+    Ok(UdpTunnel {
+        _connection: connection,
+        request_body,
+        response_body,
+        decoder,
+        ip: Some(IpEchoTarget {
+            source,
+            destination: *echo.ip(),
+            port: echo.port(),
+        }),
+    })
+}
+
+pub(super) fn benchmark_ip(server_addr: &str, echo_addr: &str) -> Result<()> {
+    let config = UdpBenchConfig::from_env()?;
+    let echo = echo_addr
+        .parse()
+        .context("CONNECT-IP requires an IPv4 echo address")?;
+    runtime()?.block_on(async {
+        for payload_size in [64, 1200] {
+            let mut tunnel =
+                tokio::time::timeout(CONNECT_TIMEOUT, open_ip(server_addr, echo)).await??;
+            let stats = tunnel
+                .run_echo_throughput(
+                    payload_size,
+                    config.duration,
+                    config.window,
+                    config.expiry,
+                    Instant::now(),
+                    0,
+                )
+                .await?;
+            super::bench_ip::report_ip("http2", payload_size, config.duration, stats)?;
         }
         Ok(())
     })

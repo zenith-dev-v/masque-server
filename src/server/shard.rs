@@ -549,13 +549,12 @@ impl Shard {
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);
-                self.relay_client_datagrams(&serviced, &mut tun_send).await;
+                self.relay_client_datagrams(&serviced, &mut tun_send);
                 self.finish_capsule_bodies(&serviced);
                 if let Some(tun) = &self.shared.tun
                     && !tun_send.is_empty()
-                    && let Err(e) = tun.send_batch(&mut tun_send).await
                 {
-                    debug!(%e, "TUN batch write failed");
+                    shard_datagrams::flush_tun_send_nonblocking(tun, &mut tun_send, &self.metrics);
                 }
             }
 

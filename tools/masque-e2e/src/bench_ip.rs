@@ -268,25 +268,35 @@ pub(crate) fn benchmark_connect_ip(server_addr: &str, echo_addr: &str) -> Result
             config.expiry,
             EchoPath::Ip(target),
         )?;
-        print_udp_result(
-            "http3",
-            "connect_ip",
-            payload_size,
-            config.duration,
-            stats.sent,
-            stats.received,
-            stats.expired,
-        );
-        println!(
-            "UDP_LOAD_LATENCY_RESULT transport=http3 path=connect_ip payload_bytes={payload_size} samples={} load_rtt_p50_us_upper={} load_rtt_p95_us_upper={} load_rtt_p99_us_upper={}",
-            stats.rtt.total,
-            stats.rtt.percentile_upper_us(50),
-            stats.rtt.percentile_upper_us(95),
-            stats.rtt.percentile_upper_us(99)
-        );
-        if stats.received == 0 {
-            bail!("CONNECT-IP received no echo responses");
-        }
+        report_ip("http3", payload_size, config.duration, stats)?;
+    }
+    Ok(())
+}
+
+pub(super) fn report_ip(
+    transport: &str,
+    payload_size: usize,
+    duration: Duration,
+    stats: super::ThroughputStats,
+) -> Result<()> {
+    print_udp_result(
+        transport,
+        "connect_ip",
+        payload_size,
+        duration,
+        stats.sent,
+        stats.received,
+        stats.expired,
+    );
+    println!(
+        "UDP_LOAD_LATENCY_RESULT transport={transport} path=connect_ip payload_bytes={payload_size} samples={} load_rtt_p50_us_upper={} load_rtt_p95_us_upper={} load_rtt_p99_us_upper={}",
+        stats.rtt.total,
+        stats.rtt.percentile_upper_us(50),
+        stats.rtt.percentile_upper_us(95),
+        stats.rtt.percentile_upper_us(99)
+    );
+    if stats.received == 0 {
+        bail!("CONNECT-IP received no echo responses");
     }
     Ok(())
 }

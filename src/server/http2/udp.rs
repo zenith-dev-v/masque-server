@@ -1,6 +1,9 @@
 //! CONNECT-UDP relay over DATAGRAM capsules on one HTTP/2 stream.
 
-use std::borrow::Cow;
+mod stage;
+#[cfg(test)]
+use stage::RETAINED_DATAGRAMS;
+use stage::{StagedDatagram, recycle_stage};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,37 +84,6 @@ impl From<std::io::Error> for RelayError {
 impl From<h2::Error> for RelayError {
     fn from(error: h2::Error) -> Self {
         Self::Stream(error)
-    }
-}
-
-enum StagedDatagram {
-    Chunk { start: usize, end: usize },
-    Owned { data: Vec<u8>, offset: usize },
-}
-
-impl StagedDatagram {
-    fn from_cow(chunk: &[u8], payload: Cow<'_, [u8]>, context_len: usize, udp_len: usize) -> Self {
-        match payload {
-            Cow::Borrowed(slice) => {
-                let base = slice.as_ptr() as usize - chunk.as_ptr() as usize;
-                let start = base + context_len;
-                let end = start + udp_len;
-                debug_assert!(end <= chunk.len());
-                Self::Chunk { start, end }
-            }
-            Cow::Owned(data) => Self::Owned {
-                data,
-                offset: context_len,
-            },
-        }
-    }
-
-    #[inline]
-    fn as_slice<'a>(&'a self, chunk: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Chunk { start, end } => &chunk[*start..*end],
-            Self::Owned { data, offset } => &data[*offset..],
-        }
     }
 }
 
@@ -306,7 +278,7 @@ pub(super) async fn serve(
             }
             if !stage.is_empty() {
                 activity.touch();
-                stage.clear();
+                recycle_stage(&mut stage);
             }
             body.flow_control().release_capacity(chunk_len)?;
         }
@@ -509,6 +481,37 @@ mod tests {
                 encoded.len(),
                 "len={len}"
             );
+        }
+    }
+
+    #[test]
+    fn udp_stage_releases_only_oversize_storage() {
+        let mut stage = Vec::with_capacity(target_udp::TARGET_BATCH_SIZE);
+        let mut decoder = DatagramCapsules::new(MAX_UDP_PAYLOAD + 8);
+        for size in [64, 1, 0, 64] {
+            let payload = vec![0x5a; size];
+            let mut frame = Vec::new();
+            encoder::encode_datagram_context_zero(&payload, &mut frame);
+            let count = 16_384 / frame.len();
+            let chunk = frame.repeat(count);
+            decoder
+                .decode_cow_with(&chunk, |_, value| {
+                    stage.push(StagedDatagram::from_cow(&chunk, value, 1, size));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(stage.len(), count);
+            assert!(stage.iter().all(|item| item.as_slice(&chunk) == payload));
+            let capacity = stage.capacity();
+            recycle_stage(&mut stage);
+            assert!(stage.is_empty());
+            assert!(stage.capacity() <= RETAINED_DATAGRAMS);
+            if size == 64 {
+                assert_eq!(stage.capacity(), capacity, "keep normal batches warm");
+            } else {
+                assert!(capacity > RETAINED_DATAGRAMS);
+                assert_eq!(stage.capacity(), 0);
+            }
         }
     }
 

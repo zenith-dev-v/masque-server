@@ -140,46 +140,12 @@ impl Default for TunSendBatch {
     }
 }
 
-/// Result of a non-blocking batched TUN write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TunWriteOutcome {
-    /// Every staged buffer in the batch was written.
-    Written(usize),
-    /// At least one write returned `WouldBlock`; the carried count records bytes
-    /// written by earlier buffers in the batch when known.
-    Backpressured(usize),
-}
-
-impl TunWriteOutcome {
-    /// Bytes known to have been written in this batch.
-    pub fn written_bytes(self) -> usize {
-        match self {
-            Self::Written(bytes) | Self::Backpressured(bytes) => bytes,
-        }
-    }
-}
-
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn classify_nonblocking_write_result(
-    result: std::io::Result<usize>,
-) -> std::io::Result<TunWriteOutcome> {
-    match result {
-        Ok(written) => Ok(TunWriteOutcome::Written(written)),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            Ok(TunWriteOutcome::Backpressured(0))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
-fn finish_nonblocking_write_batch(written: usize, backpressured: bool) -> TunWriteOutcome {
-    if backpressured {
-        TunWriteOutcome::Backpressured(written)
-    } else {
-        TunWriteOutcome::Written(written)
-    }
-}
+mod write;
+pub use write::TunWriteOutcome;
+#[cfg(any(target_os = "linux", test))]
+use write::classify_nonblocking_write_result;
+#[cfg(any(not(target_os = "linux"), test))]
+use write::finish_nonblocking_write_batch;
 
 /// Wraps the async TUN device with server-specific configuration.
 pub struct TunManager {
@@ -267,19 +233,14 @@ impl TunManager {
         }
     }
 
-    /// Non-blocking batched write for dedicated synchronous event loops (such as
-    /// Linux `io_uring` shard threads). `WouldBlock` drops remaining buffered
+    /// Non-blocking batched write for both HTTP/3 event loops. `WouldBlock` drops remaining buffered
     /// writes cleanly so the shard loop never stalls on TUN backpressure. The
     /// batch is left empty.
     pub fn try_send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<TunWriteOutcome> {
-        if batch.used == 0 {
-            return Ok(TunWriteOutcome::Written(0));
-        }
-
-        let result = {
+        write::write_once(&mut batch.used, |count| {
             #[cfg(target_os = "linux")]
             {
-                let packets = &mut batch.packets[..batch.used];
+                let packets = &mut batch.packets[..count];
                 classify_nonblocking_write_result(
                     std::ops::Deref::deref(self.device.as_ref()).send_multiple(
                         &mut batch.gro_table,
@@ -293,7 +254,7 @@ impl TunManager {
                 let mut total = 0;
                 let mut backpressured = false;
                 let mut result = Ok(());
-                for packet in batch.packets[..batch.used].iter() {
+                for packet in batch.packets[..count].iter() {
                     match self.device.try_send(&packet[TUN_SEND_OFFSET..]) {
                         Ok(written) => total += written,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -307,10 +268,7 @@ impl TunManager {
                 }
                 result.map(|()| finish_nonblocking_write_batch(total, backpressured))
             }
-        };
-
-        batch.clear();
-        result
+        })
     }
 
     /// The configured MTU.
@@ -327,6 +285,25 @@ impl TunManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_backpressure_clears_staged_prefix_once() {
+        let mut batch = TunSendBatch::new();
+        for _ in 0..TUN_BATCH_SIZE {
+            batch.push(b"old");
+        }
+        let outcome = write::write_once(&mut batch.used, |count| {
+            assert_eq!(count, TUN_BATCH_SIZE);
+            Ok(TunWriteOutcome::Backpressured(3))
+        })
+        .unwrap();
+        assert_eq!(outcome.written_bytes(), 3);
+        assert!(batch.is_empty());
+        write::write_once(&mut batch.used, |_| panic!("replayed batch")).unwrap();
+        batch.push(b"new");
+        assert_eq!(&batch.packets[0][TUN_SEND_OFFSET..], b"new");
+        assert_eq!(batch.used, 1);
+    }
 
     #[test]
     fn classify_nonblocking_write_result_distinguishes_would_block_from_errors() {
