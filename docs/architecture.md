@@ -409,8 +409,19 @@ The server allocates IPv4/IPv6 addresses, publishes them through
 `ADDRESS_ASSIGN`, and advertises routes with `ROUTE_ADVERTISEMENT`. Client
 packets are accepted only when their source matches the tunnel assignment.
 A shared routing table maps return traffic to its owning HTTP stream. HTTP/3
-owners are reached through a shard queue; HTTP/2 owners use a per-stream queue
-whose packet capacity is derived from the configured H2 send-buffer budget.
+owners reached through a shard queue receive a preframed HTTP Datagram after
+the dispatcher reserves one packet permit. The shard checks the current
+connection and tunnel before sending. Native DATAGRAM takes ownership of
+the buffer. Capsule fallback strips the precomputed prefix and frames the
+original IP packet. Inline delivery borrows the TUN buffer until framing.
+HTTP/2 owners use a per-stream queue with capacity derived from the
+configured H2 send-buffer budget.
+
+Both HTTP/3 loops use a nonblocking TUN write and consume the batch once.
+A write can accept a prefix before reporting backpressure. Replaying the
+batch would duplicate packets. The metric counts affected batches because
+the exact dropped packet count may be unavailable. HTTP/2 writes remain
+asynchronous within each stream.
 
 CONNECT-IP requires Linux TUN support and `CAP_NET_ADMIN`. With TUN offload,
 the file descriptor carries virtio headers and GSO aggregates; setup falls back

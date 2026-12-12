@@ -276,13 +276,21 @@ pub(super) fn stage_forwarded_tun_packet(
         on_drop(shard, 1);
         return;
     };
+    // Only H3 routes reach this queue. The owning shard still validates
+    // that the connection and tunnel are live before handing the frame to QUIC.
+    let Ok(header) = crate::datagram::DatagramHeader::new(owner.stream_id) else {
+        on_drop(shard, 1);
+        return;
+    };
     let batch = &mut pending[shard];
     if let Some(slots) = &mut batch.slots {
         slots.merge(permit);
     } else {
         batch.slots = Some(permit);
     }
-    batch.packets.push((owner, Bytes::copy_from_slice(packet)));
+    batch
+        .packets
+        .push((owner, Bytes::from(header.encode(packet))));
 }
 
 pub(super) fn flush_pending_tun_batches(
@@ -391,6 +399,28 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
+    fn invalid_forwarded_stream_returns_the_reserved_permit() {
+        let slots = [Arc::new(Semaphore::new(1))];
+        let mut pending = [PendingTunBatch::default()];
+        let mut dropped = 0;
+        stage_forwarded_tun_packet(
+            &slots,
+            0,
+            TunnelOwner {
+                conn_id: 3,
+                stream_id: 1,
+            },
+            b"packet",
+            &mut pending,
+            |_, count| dropped += count,
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(slots[0].available_permits(), 1);
+        assert!(pending[0].packets.is_empty());
+        assert!(pending[0].slots.is_none());
+    }
+
+    #[test]
     fn dispatch_tun_targets_routes_http3_and_http2_and_enforces_permits() {
         let h2_metrics = Metrics::new(false)
             .register_listener(
@@ -470,9 +500,9 @@ mod tests {
         let packets: Vec<_> = forwarded.packets.collect();
         assert_eq!(packets.len(), 2);
         assert_eq!(packets[0].0, owner0);
-        assert_eq!(packets[0].1.as_ref(), b"pkt-s0-a");
+        assert_eq!(packets[0].1.as_ref(), b"\x01\x00pkt-s0-a");
         assert_eq!(packets[1].0, owner0);
-        assert_eq!(packets[1].1.as_ref(), b"pkt-s0-b");
+        assert_eq!(packets[1].1.as_ref(), b"\x01\x00pkt-s0-b");
         drop(packets);
         drop(forwarded._slots);
         assert_eq!(tun_slots[0].available_permits(), 2);

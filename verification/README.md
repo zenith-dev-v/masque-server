@@ -66,6 +66,12 @@ cargo test --locked --manifest-path verification/rust/Cargo.toml --features conc
 
 - Z3 5.4.1 checks a satisfiable domain followed by an unsatisfiable negation for each obligation.
 - Lean 4.36.0 uses the standard library and an exact compiler commit. The runner rejects unexpected axioms, missing theorem audits and compilation warnings. It also executes the Lean transition function and compares all non-stuttering edges at every reachable one-stream projection from the Rust BFS.
+- The Kani wire group checks CONNECT-IP framing for symbolic stream IDs
+  and 0–8 payload bytes. The batch group checks that an H3 flush consumes
+  0–64 staged slots once across success, partial progress, backpressure and
+  error cases. It also checks H2 UDP descriptor retention with one live entry
+  and capacities 1–8192. Kernel delivery, allocator internals and scheduling
+  latency remain outside these bounds.
 - Kani 0.68.0 with CBMC 6.11.0 uses nightly-2026-08-21. Each harness declares its actual bound in source. The timer harnesses use two concrete heap entries, force both swap directions, and check cancellation and expiration at a symbolic time under a two-slot position-map contract. The release heap uses FxHashMap. The GSO harness uses the production 16-datagram constant and models a successful prefix, EMSGSIZE fallback, WouldBlock and receive truncation. Crypto, entropy, time and kernel internals remain outside those proofs.
 - The `uring` teardown harness uses the production `RingRequests` reclaim predicate with symbolic request counts, poll and multishot receive flags, and independent results from both buffer unregistrations. It also checks that one canceled target receive requires a terminal CQE for its current generation. The harness also checks that registered fixed files can be unregistered only after the tracked requests retire, independently of buffer unregistration. Kernel completion delivery and unregister semantics are trusted inputs. The Linux CONNECT-IP policy script checks immediate restart on the same listener.
 - Tamarin 1.12.0 uses Maude 3.5.1. Closed-state trace lemmas have no explicit trace cutoff. Counterfactual searches use breadth-first search with depth bound 20. Method-scoped Rust syntax and textual symbolic premise checks force review when a production anchor or symbolic premise changes. Tier 1 checks fingerprints of the Lean step and Rust BFS projections. Update those fingerprints only after replaying the executable comparison. Run `python3 verification/mutations.py` for disposable production and Lean mutation controls.

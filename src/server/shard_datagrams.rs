@@ -20,7 +20,6 @@ pub(crate) fn advance_datagram_payload(mut wire: Bytes, payload_offset: usize) -
     wire
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(super) fn record_tun_write_outcome(
     result: std::io::Result<crate::tun::TunWriteOutcome>,
     metrics: &ShardMetrics,
@@ -35,7 +34,6 @@ pub(super) fn record_tun_write_outcome(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn flush_tun_send_nonblocking(
     tun: &TunManager,
     tun_send: &mut TunSendBatch,
@@ -44,7 +42,6 @@ pub(super) fn flush_tun_send_nonblocking(
     record_tun_write_outcome(tun.try_send_batch(tun_send), metrics);
 }
 
-#[cfg(target_os = "linux")]
 fn stage_validated_ip_to_tun(
     shared: &Shared,
     metrics: &ShardMetrics,
@@ -69,6 +66,29 @@ fn stage_validated_ip_to_tun(
             flush_tun_send_nonblocking(tun, tun_send, metrics);
         }
         tun_send.push(payload);
+    }
+}
+
+/// Inline reads still borrow the device buffer. Cross-shard packets already
+/// own their HTTP Datagram framing, including the zero Context ID.
+enum TunPacket<'a> {
+    Local(&'a [u8]),
+    Forwarded(Bytes),
+}
+
+impl TunPacket<'_> {
+    fn payload(&self, header: &datagram::DatagramHeader) -> Option<&[u8]> {
+        match self {
+            Self::Local(packet) => Some(packet),
+            Self::Forwarded(wire) => wire.strip_prefix(header.as_bytes()),
+        }
+    }
+
+    fn into_wire(self, header: &datagram::DatagramHeader) -> Bytes {
+        match self {
+            Self::Local(packet) => header.encode_bytes(packet),
+            Self::Forwarded(wire) => wire,
+        }
     }
 }
 
@@ -108,11 +128,7 @@ impl Shard {
     ///
     /// A connection only has datagrams to hand over after receiving a packet,
     /// which is exactly what puts it in `dirty`.
-    pub(super) async fn relay_client_datagrams(
-        &mut self,
-        dirty: &[u64],
-        tun_send: &mut TunSendBatch,
-    ) {
+    pub(super) fn relay_client_datagrams(&mut self, dirty: &[u64], tun_send: &mut TunSendBatch) {
         // Which tunnels have datagrams waiting to be written, so the flush at
         // the end of each connection does not have to scan all of them.
         let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
@@ -216,25 +232,15 @@ impl Shard {
                         NativeDatagramRoute::Ip(row_index) => {
                             let payload = &wire[payload_offset..];
                             let tunnel = client.streams.ip_at_mut(row_index);
-                            if !super::tun_dispatch::validate_client_ip_packet(
+                            stage_validated_ip_to_tun(
+                                &self.shared,
+                                &self.metrics,
+                                tunnel,
                                 payload,
-                                &tunnel.assigned_addrs,
-                                &self.shared.ip_policy,
                                 stream_id,
-                                "http3",
-                            ) {
-                                continue;
-                            }
-
-                            tunnel.last_activity = now;
-                            if let Some(tun) = &self.shared.tun {
-                                if tun_send.is_full()
-                                    && let Err(e) = tun.send_batch(tun_send).await
-                                {
-                                    debug!(%e, "TUN batch write failed");
-                                }
-                                tun_send.push(payload);
-                            }
+                                now,
+                                tun_send,
+                            );
                             continue;
                         }
                         NativeDatagramRoute::Pending => {}
@@ -266,29 +272,15 @@ impl Shard {
 
                     // Check IP tunnels — validate source and destination before TUN.
                     if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                        if !super::tun_dispatch::validate_client_ip_packet(
+                        stage_validated_ip_to_tun(
+                            &self.shared,
+                            &self.metrics,
+                            tunnel,
                             payload,
-                            &tunnel.assigned_addrs,
-                            &self.shared.ip_policy,
                             stream_id,
-                            "http3",
-                        ) {
-                            continue;
-                        }
-
-                        tunnel.last_activity = now;
-
-                        // Stage for the TUN device rather than writing each packet
-                        // on its own, so the offload path can coalesce them into
-                        // one write instead of a syscall per packet.
-                        if let Some(tun) = &self.shared.tun {
-                            if tun_send.is_full()
-                                && let Err(e) = tun.send_batch(tun_send).await
-                            {
-                                debug!(%e, "TUN batch write failed");
-                            }
-                            tun_send.push(payload);
-                        }
+                            now,
+                            tun_send,
+                        );
                         continue;
                     }
                 }
@@ -674,7 +666,7 @@ impl Shard {
             };
             match target {
                 RouteTarget::Http3 { owner, shard } if shard == self.index => {
-                    self.relay_local_tun_packet(owner, packet, now);
+                    self.relay_local_tun_packet(owner, TunPacket::Local(packet), now);
                 }
                 RouteTarget::Http3 { owner, shard } => stage_forwarded_tun_packet(
                     &self.shared.tun_slots,
@@ -703,7 +695,7 @@ impl Shard {
         loop {
             let count = remaining.min(batch.packets.len());
             for (owner, packet) in batch.packets.by_ref().take(count) {
-                self.relay_local_tun_packet(owner, &packet, now);
+                self.relay_local_tun_packet(owner, TunPacket::Forwarded(packet), now);
             }
             remaining -= count;
             if batch.packets.len() != 0 {
@@ -716,7 +708,7 @@ impl Shard {
         }
     }
 
-    fn relay_local_tun_packet(&mut self, owner: TunnelOwner, pkt: &[u8], now: Instant) {
+    fn relay_local_tun_packet(&mut self, owner: TunnelOwner, pkt: TunPacket<'_>, now: Instant) {
         let Some(client) = self.connections.get_mut(&owner.conn_id) else {
             return;
         };
@@ -725,7 +717,10 @@ impl Shard {
             if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
                 tunnel.last_activity = now;
                 self.dirty.mark(owner.conn_id);
-                if !client.queue_datagram_capsule(owner.stream_id, pkt) {
+                if !pkt
+                    .payload(&tunnel.header)
+                    .is_some_and(|payload| client.queue_datagram_capsule(owner.stream_id, payload))
+                {
                     self.metrics.record_datagram_queue_drop(1);
                 }
             }
@@ -734,8 +729,7 @@ impl Shard {
 
         // Update tunnel activity and send DATAGRAM to client.
         if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
-            // Check for backpressure before framing, so a full queue costs no
-            // allocation.
+            // Local packets still need framing. Check capacity before allocating.
             if client.quic.is_dgram_send_queue_full() {
                 self.metrics.record_datagram_queue_drop(1);
                 return;
@@ -744,7 +738,7 @@ impl Shard {
             tunnel.last_activity = now;
             self.dirty.mark(owner.conn_id);
 
-            match client.quic.dgram_send_buf(tunnel.header.encode_bytes(pkt)) {
+            match client.quic.dgram_send_buf(pkt.into_wire(&tunnel.header)) {
                 Ok(()) => {}
                 Err(quiche::Error::Done) => self.metrics.record_datagram_queue_drop(1),
                 // Oversized, or datagrams disabled — dropping this packet says
@@ -764,6 +758,21 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_tun_reuses_wire_and_capsules_only_get_ip_payload() {
+        for id in [0, 252, 256, 65536, (1 << 62) - 4] {
+            let header = datagram::DatagramHeader::new(id).unwrap();
+            let ip = &[0x45; 1280];
+            let wire = Bytes::from(header.encode(ip));
+            let ptr = wire.as_ptr();
+            let packet = TunPacket::Forwarded(wire);
+            assert_eq!(packet.payload(&header), Some(ip.as_slice()));
+            let sent = packet.into_wire(&header);
+            assert_eq!(sent.as_ptr(), ptr);
+            assert_eq!(sent, TunPacket::Local(ip).into_wire(&header));
+        }
+    }
 
     #[tokio::test]
     async fn udp_receive_failure_releases_tunnel_and_capsule_resources() {

@@ -22,7 +22,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
                                         "harnesses": sorted(expected)}},
                 }
                 (root / f"kani-{group}.json").write_text(json.dumps(item))
-            self.assertEqual(len(set(replay.kani(root)["harnesses"])), 24)
+            self.assertEqual(len(set(replay.kani(root)["harnesses"])), 27)
             path = root / "kani-timer.json"
             item = reports["timer"]
             path.write_text(json.dumps({**item, "source": "b" * 40}))

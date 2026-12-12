@@ -434,6 +434,71 @@
       "scope": "IPv4 Kani uses two arbitrary input ranges (covering u32 checked_add_one). IPv6 Kani uses two ordered cells for merge and lookup. Lean proves membership and canonical output for production left-scan merge, Array partition_point lookup, and two-cursor intersection over Nat; Rust sort_unstable_by ordering remains outside Lean."
     },
     {
+      "id": "tun.forwarded.datagram",
+      "source": "project forwarding contract",
+      "strength": "project",
+      "role": "TUN return path",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "A routed packet has a live CONNECT-IP owner and a queue permit.",
+      "outcome": "Emit exactly one Quarter Stream ID and context zero for native DATAGRAM or only the IP payload for capsule framing.",
+      "owner": "TUN return path",
+      "implementation": "src/server/tun_dispatch.rs",
+      "tests": [
+        "forwarded_tun_reuses_wire_and_capsules_only_get_ip_payload",
+        "invalid_forwarded_stream_returns_the_reserved_permit",
+        "dispatch_tun_targets_routes_http3_and_http2_and_enforces_permits"
+      ],
+      "evidence": [
+        "production_forwarded_ip_frame"
+      ],
+      "scope": "Kani checks every u64 ID and payload lengths 0 through 8. Ownership transfer, full-size payload and permit release are native tests."
+    },
+    {
+      "id": "tun.write.progress",
+      "source": "project forwarding contract",
+      "strength": "project",
+      "role": "TUN write path",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "A shard flushes a staged batch.",
+      "outcome": "Consume the staged prefix once, including partial progress, backpressure and errors. Do not replay an accepted prefix.",
+      "owner": "TUN write path",
+      "implementation": "src/tun/write.rs",
+      "tests": [
+        "record_tun_write_outcome_counts_backpressure_batches_without_packet_drops",
+        "finish_nonblocking_write_batch_preserves_partial_written_bytes",
+        "tun_backpressure_clears_staged_prefix_once"
+      ],
+      "evidence": [
+        "tun_batch_consumed_once"
+      ],
+      "scope": "Kani checks 0 through 64 slots, symbolic byte counts, WouldBlock and a representative hard error. Kernel readiness and offload are trusted."
+    },
+    {
+      "id": "udp.stage.retention",
+      "source": "project forwarding contract",
+      "strength": "project",
+      "role": "CONNECT-UDP relay",
+      "transport": [
+        "HTTP/2"
+      ],
+      "precondition": "All valid datagrams in one DATA chunk were handled.",
+      "outcome": "Drop owned fragments and retain at most 256 descriptors across chunks.",
+      "owner": "CONNECT-UDP relay",
+      "implementation": "src/server/http2/udp/stage.rs",
+      "tests": [
+        "udp_stage_releases_only_oversize_storage",
+        "staged_datagram_borrows_chunk_slices_and_handles_split_owned_payloads"
+      ],
+      "evidence": [
+        "udp_stage_retention"
+      ],
+      "scope": "Kani checks one owned or borrowed descriptor at capacities 1 through 8192. Native tests exercise dense batches. The limit applies after draining, not during decode."
+    },
+    {
       "id": "socket.batch",
       "source": "Linux UAPI",
       "strength": "project",

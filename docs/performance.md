@@ -211,6 +211,10 @@ super-packet correctly.
 
 ## Local benchmark
 
+The [Linux comparison with v0.1.7](performance-v0.1.7-comparison.md)
+covers HTTP/2 and HTTP/3 forwarding, real TUN devices, GSO, concurrency,
+mixed traffic and a simulated 150 ms RTT.
+
 The HTTP/3 client retries temporarily blocked request headers within a
 ten-second deadline and stops if the connection closes. Time spent waiting
 for QUIC capacity is included in the reported CONNECT setup interval.
@@ -295,6 +299,14 @@ cargo build --workspace --release
 sudo env MASQUE_BENCH_BIN_DIR=target/release MASQUE_IP_BENCH_TUN_OFFLOAD=1 \
   bash scripts/connect-ip-bench.sh
 ```
+
+The IP script accepts `MASQUE_BENCH_TRANSPORT=http3` (default) or `http2`.
+Both return `UDP_RESULT` and `UDP_LOAD_LATENCY_RESULT` with `path=connect_ip`
+for 64 and 1200 byte UDP payloads. For H3, use `MASQUE_BENCH_QUIC_GSO=1`
+to request QUIC transmit segmentation or `MASQUE_BENCH_IO_URING=0` to force
+Tokio. The defaults are GSO off and io_uring requested. These options are
+independent of TUN offload. Inspect the server log for actual io_uring use
+when collecting private results with `MASQUE_BENCH_RESULTS_DIR`.
 
 Alternate `MASQUE_IP_BENCH_TUN_OFFLOAD=0` and `1` for at least three rounds,
 and confirm `IP_BENCH_TUN effective_offload` before interpreting the results.
