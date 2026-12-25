@@ -2643,3 +2643,562 @@ fn udp_bind_context_table_invariants() {
         dgram_sid == closed_sid && dgram_cid == closed_cid
     );
 }
+
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/resolver/cache_core.rs"]
+mod dns_cache_core;
+
+#[derive(Clone, Copy, Default)]
+struct FixedCacheIndex2 {
+    e0: Option<(u8, usize)>,
+    e1: Option<(u8, usize)>,
+}
+
+impl dns_cache_core::CacheIndex<u8> for FixedCacheIndex2 {
+    fn get_slot(&self, key: &u8) -> Option<usize> {
+        if let Some((k, slot)) = self.e0
+            && k == *key
+        {
+            return Some(slot);
+        }
+        if let Some((k, slot)) = self.e1
+            && k == *key
+        {
+            return Some(slot);
+        }
+        None
+    }
+
+    fn insert_slot(&mut self, key: u8, slot: usize) -> Option<usize> {
+        if let Some((k, s)) = &mut self.e0
+            && *k == key
+        {
+            let old = *s;
+            *s = slot;
+            return Some(old);
+        }
+        if let Some((k, s)) = &mut self.e1
+            && *k == key
+        {
+            let old = *s;
+            *s = slot;
+            return Some(old);
+        }
+        if self.e0.is_none() {
+            self.e0 = Some((key, slot));
+            return None;
+        }
+        if self.e1.is_none() {
+            self.e1 = Some((key, slot));
+            return None;
+        }
+        panic!("FixedCacheIndex2 capacity exceeded");
+    }
+
+    fn remove_slot(&mut self, key: &u8) -> Option<usize> {
+        if let Some((k, s)) = self.e0
+            && k == *key
+        {
+            self.e0 = None;
+            return Some(s);
+        }
+        if let Some((k, s)) = self.e1
+            && k == *key
+        {
+            self.e1 = None;
+            return Some(s);
+        }
+        None
+    }
+
+    fn len_slots(&self) -> usize {
+        usize::from(self.e0.is_some()) + usize::from(self.e1.is_some())
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn dns_cache_ttl_clamping_and_zero_bypass() {
+    use dns_cache_core::{
+        HttpAge, apply_http_age_to_ttl, effective_negative_ttl_secs, effective_positive_ttl_secs,
+        merge_http_age_header, normalize_ttl_secs, parse_http_age_value,
+    };
+
+    let has_ttl: bool = kani::any();
+    let raw_ttl: u32 = kani::any();
+    let wire_ttl = has_ttl.then_some(raw_ttl);
+    let max_ttl: u64 = kani::any();
+
+    // RFC 2181 §8: high-bit TTL normalizes to 0; low 31 bits are preserved.
+    let norm_ttl = normalize_ttl_secs(raw_ttl);
+    if (raw_ttl & 0x8000_0000) != 0 {
+        assert_eq!(norm_ttl, 0);
+    } else {
+        assert_eq!(norm_ttl, raw_ttl);
+    }
+
+    // Both positive and negative TTL clamping treat missing, zero, and high-bit
+    // TTLs as non-cacheable (no fallback to max_ttl when SOA/TTL is absent).
+    let pos = effective_positive_ttl_secs(wire_ttl, max_ttl);
+    let neg = effective_negative_ttl_secs(wire_ttl, max_ttl);
+    assert_eq!(pos, neg);
+    match (wire_ttl, max_ttl) {
+        (None, _) | (_, 0) => {
+            assert!(pos.is_none());
+            assert!(neg.is_none());
+        }
+        (Some(ttl), cap) => {
+            let norm = normalize_ttl_secs(ttl);
+            if norm == 0 {
+                assert!(pos.is_none());
+                assert!(neg.is_none());
+            } else {
+                let eff = pos.expect("valid nonzero ttl must cache");
+                assert!(eff >= 1 && eff <= cap && eff <= u64::from(norm));
+                assert_eq!(eff, u64::from(norm).min(cap));
+            }
+        }
+    }
+
+    // RFC 8484 §5.1: apply DoH HTTP Age via saturating subtraction after RFC 2181
+    // normalization and strictly before local ceiling clamping.
+    let age_is_valid: bool = kani::any();
+    let age_secs: u32 = kani::any();
+    let age = if age_is_valid {
+        HttpAge::Seconds(age_secs)
+    } else {
+        HttpAge::Invalid
+    };
+    let aged = apply_http_age_to_ttl(wire_ttl, age);
+    let aged_pos = effective_positive_ttl_secs(aged, max_ttl);
+    let aged_neg = effective_negative_ttl_secs(aged, max_ttl);
+    assert_eq!(aged_pos, aged_neg);
+    if !has_ttl || !age_is_valid {
+        assert!(aged.is_none());
+        assert!(aged_pos.is_none());
+        assert!(aged_neg.is_none());
+    } else {
+        let remaining = norm_ttl.saturating_sub(age_secs);
+        assert_eq!(aged, Some(remaining));
+        if max_ttl == 0 || remaining == 0 {
+            assert!(aged_pos.is_none());
+        } else {
+            assert_eq!(aged_pos, Some(u64::from(remaining).min(max_ttl)));
+        }
+    }
+
+    // Concrete ordering witness: TTL=600, Age=250, cap=300 => 300; TTL=60, Age=60 => None.
+    assert_eq!(
+        effective_positive_ttl_secs(apply_http_age_to_ttl(Some(600), HttpAge::Seconds(250)), 300),
+        Some(300)
+    );
+    assert_eq!(
+        effective_negative_ttl_secs(apply_http_age_to_ttl(Some(60), HttpAge::Seconds(60)), 300),
+        None
+    );
+
+    // Duplicate or non-UTF-8 Age headers fail closed to HttpAge::Invalid.
+    assert_eq!(
+        merge_http_age_header(Some(HttpAge::Seconds(1)), Some("2")),
+        Some(HttpAge::Invalid)
+    );
+    assert_eq!(merge_http_age_header(None, None), Some(HttpAge::Invalid));
+
+    // Bounded symbolic ASCII parsing (0..=3 bytes) plus u32 overflow boundaries.
+    let buf: [u8; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    for &b in &buf[..len] {
+        kani::assume(b.is_ascii());
+    }
+    if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+        let parsed = parse_http_age_value(text);
+        let trimmed = text.trim_matches(|c| c == ' ' || c == '\t');
+        let all_digits = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+        if !all_digits {
+            assert_eq!(parsed, HttpAge::Invalid);
+        } else {
+            assert!(matches!(parsed, HttpAge::Seconds(v) if v <= 999));
+        }
+    }
+    assert_eq!(
+        parse_http_age_value("4294967295"),
+        HttpAge::Seconds(u32::MAX)
+    );
+    assert_eq!(parse_http_age_value("4294967296"), HttpAge::Invalid);
+}
+
+struct FixedSlotStore2<T> {
+    s0: Option<T>,
+    s1: Option<T>,
+    len: usize,
+}
+
+impl<T> Default for FixedSlotStore2<T> {
+    fn default() -> Self {
+        Self {
+            s0: None,
+            s1: None,
+            len: 0,
+        }
+    }
+}
+
+impl<T> dns_cache_core::SlotStore<T> for FixedSlotStore2<T> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, idx: usize) -> Option<&T> {
+        match idx {
+            0 => self.s0.as_ref(),
+            1 => self.s1.as_ref(),
+            _ => panic!("FixedSlotStore2 index out of bounds"),
+        }
+    }
+
+    fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        match idx {
+            0 => self.s0.as_mut(),
+            1 => self.s1.as_mut(),
+            _ => panic!("FixedSlotStore2 index out of bounds"),
+        }
+    }
+
+    fn set(&mut self, idx: usize, value: Option<T>) {
+        match idx {
+            0 => self.s0 = value,
+            1 => self.s1 = value,
+            _ => panic!("FixedSlotStore2 index out of bounds"),
+        }
+    }
+
+    fn take(&mut self, idx: usize) -> Option<T> {
+        match idx {
+            0 => self.s0.take(),
+            1 => self.s1.take(),
+            _ => panic!("FixedSlotStore2 index out of bounds"),
+        }
+    }
+
+    fn push_empty(&mut self) -> usize {
+        let idx = self.len;
+        match idx {
+            0 => self.s0 = None,
+            1 => self.s1 = None,
+            _ => panic!("FixedSlotStore2 capacity exceeded"),
+        }
+        self.len += 1;
+        idx
+    }
+}
+
+#[derive(Default)]
+struct FixedFreeList2 {
+    f0: usize,
+    f1: usize,
+    len: usize,
+}
+
+impl dns_cache_core::FreeList for FixedFreeList2 {
+    fn push_free(&mut self, idx: usize) {
+        match self.len {
+            0 => self.f0 = idx,
+            1 => self.f1 = idx,
+            _ => panic!("FixedFreeList2 capacity exceeded"),
+        }
+        self.len += 1;
+    }
+
+    fn pop_free(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        match self.len {
+            0 => Some(self.f0),
+            1 => Some(self.f1),
+            _ => unreachable!(),
+        }
+    }
+
+    fn len_free(&self) -> usize {
+        self.len
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn dns_cache_lru_bounds_and_expiry() {
+    let max_entries: usize = kani::any();
+    kani::assume(max_entries <= 2);
+    let mut table = dns_cache_core::LruTable::<
+        u8,
+        u8,
+        u8,
+        FixedCacheIndex2,
+        FixedSlotStore2<_>,
+        FixedFreeList2,
+    >::with_storage(
+        max_entries,
+        FixedCacheIndex2::default(),
+        FixedSlotStore2::default(),
+        FixedFreeList2::default(),
+    );
+
+    let mut now: u8 = 0;
+    for _step in 0..3 {
+        let delta: u8 = kani::any();
+        kani::assume(delta <= 10);
+        now = now.wrapping_add(delta);
+        let is_insert: bool = kani::any();
+        let key: u8 = kani::any();
+        kani::assume(key < 3);
+        if is_insert {
+            let val: u8 = kani::any();
+            let ttl: u8 = kani::any();
+            kani::assume(ttl <= 10);
+            let expires_at = now.wrapping_add(ttl);
+            table.insert(key, val, expires_at, now);
+            if max_entries == 0 {
+                assert!(table.len() == 0);
+            } else if ttl > 0 {
+                assert!(table.get(&key, now) == Some(&val));
+            } else {
+                assert!(table.get(&key, now).is_none());
+            }
+        } else {
+            let _ = table.get(&key, now);
+        }
+        assert!(table.len() <= table.max_entries());
+    }
+    table.check_invariants();
+}
+
+#[derive(Default)]
+struct LruOracle2 {
+    mru: Option<(u8, bool, u8)>,
+    lru: Option<(u8, bool, u8)>,
+}
+
+impl LruOracle2 {
+    fn len(&self) -> usize {
+        usize::from(self.mru.is_some()) + usize::from(self.lru.is_some())
+    }
+
+    fn remove(&mut self, key: u8) -> bool {
+        if let Some((k, _, _)) = self.mru
+            && k == key
+        {
+            self.mru = self.lru.take();
+            return true;
+        }
+        if let Some((k, _, _)) = self.lru
+            && k == key
+        {
+            self.lru = None;
+            return true;
+        }
+        false
+    }
+
+    fn get(&mut self, key: u8, now: u8) -> Option<bool> {
+        if let Some((_, val, exp)) = self.mru.filter(|(k, _, _)| *k == key) {
+            if now >= exp {
+                self.mru = self.lru.take();
+                return None;
+            }
+            return Some(val);
+        }
+        if let Some((k, val, exp)) = self.lru.filter(|(k, _, _)| *k == key) {
+            if now >= exp {
+                self.lru = None;
+                return None;
+            }
+            self.lru = self.mru.take();
+            self.mru = Some((k, val, exp));
+            return Some(val);
+        }
+        None
+    }
+
+    fn insert(&mut self, cap: usize, key: u8, val: bool, exp: u8, now: u8) {
+        if cap == 0 || exp <= now {
+            self.remove(key);
+            return;
+        }
+        self.remove(key);
+        if cap == 1 {
+            self.mru = Some((key, val, exp));
+            self.lru = None;
+        } else {
+            self.lru = self.mru.take();
+            self.mru = Some((key, val, exp));
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn dns_cache_lru_matches_reference_oracle() {
+    let max_entries: usize = kani::any();
+    kani::assume(max_entries <= 2);
+    let mut table = dns_cache_core::LruTable::<
+        u8,
+        bool,
+        u8,
+        FixedCacheIndex2,
+        FixedSlotStore2<_>,
+        FixedFreeList2,
+    >::with_storage(
+        max_entries,
+        FixedCacheIndex2::default(),
+        FixedSlotStore2::default(),
+        FixedFreeList2::default(),
+    );
+    let mut oracle = LruOracle2::default();
+    let mut now: u8 = 0;
+
+    for _step in 0..3 {
+        let delta: u8 = kani::any();
+        kani::assume(delta <= 3);
+        now = now.wrapping_add(delta);
+        let op: u8 = kani::any();
+        kani::assume(op < 3);
+        let key: u8 = kani::any();
+        kani::assume(key < 3);
+
+        match op {
+            0 => {
+                let val: bool = kani::any();
+                let ttl: u8 = kani::any();
+                kani::assume(ttl <= 3);
+                let exp = now.wrapping_add(ttl);
+                table.insert(key, val, exp, now);
+                oracle.insert(max_entries, key, val, exp, now);
+            }
+            1 => {
+                let actual = table.get(&key, now).copied();
+                let expected = oracle.get(key, now);
+                assert!(actual == expected);
+            }
+            _ => {
+                assert!(table.remove(&key) == oracle.remove(key));
+            }
+        }
+        assert!(table.len() == oracle.len());
+    }
+
+    let probe: u8 = kani::any();
+    kani::assume(probe < 3);
+    assert!(table.get(&probe, now).copied() == oracle.get(probe, now));
+    table.check_invariants();
+}
+
+#[kani::proof]
+fn dns_cache_fast_path_and_dual_stack_consistency() {
+    use dns_cache_core::{
+        CacheFamilyOrder, CachedDualStackDecision, CachedFamilyState, resolve_cached_dual_stack,
+    };
+    use dns_strategy::{DualStackDecision, DualStackFamily, combine_dual_stack_decision};
+
+    let order = match kani::any::<u8>() % 4 {
+        0 => CacheFamilyOrder::Ipv6First,
+        1 => CacheFamilyOrder::Ipv4First,
+        2 => CacheFamilyOrder::Ipv4Only,
+        _ => CacheFamilyOrder::Ipv6Only,
+    };
+    let sample = |tag: u8| match tag % 3 {
+        0 => CachedFamilyState::Miss,
+        1 => CachedFamilyState::Negative,
+        _ => CachedFamilyState::Positive,
+    };
+    let v4 = sample(kani::any());
+    let v6 = sample(kani::any());
+    let decision = resolve_cached_dual_stack(order, v4, v6);
+
+    let to_ds = |state: CachedFamilyState| match state {
+        CachedFamilyState::Positive => DualStackFamily::Addresses,
+        CachedFamilyState::Negative => DualStackFamily::Empty,
+        CachedFamilyState::Miss => DualStackFamily::SnapshotIncomplete,
+    };
+
+    match order {
+        CacheFamilyOrder::Ipv4Only => match v4 {
+            CachedFamilyState::Miss => {
+                assert!(decision == CachedDualStackDecision::CacheMiss);
+            }
+            CachedFamilyState::Negative => {
+                assert!(decision == CachedDualStackDecision::AuthoritativeEmpty);
+            }
+            CachedFamilyState::Positive => {
+                assert!(decision == CachedDualStackDecision::V4Only);
+            }
+        },
+        CacheFamilyOrder::Ipv6Only => match v6 {
+            CachedFamilyState::Miss => {
+                assert!(decision == CachedDualStackDecision::CacheMiss);
+            }
+            CachedFamilyState::Negative => {
+                assert!(decision == CachedDualStackDecision::AuthoritativeEmpty);
+            }
+            CachedFamilyState::Positive => {
+                assert!(decision == CachedDualStackDecision::V6Only);
+            }
+        },
+        CacheFamilyOrder::Ipv4First => {
+            let ds = combine_dual_stack_decision(to_ds(v4), to_ds(v6));
+            if v4 == CachedFamilyState::Miss || v6 == CachedFamilyState::Miss {
+                assert!(decision == CachedDualStackDecision::CacheMiss);
+                assert!(matches!(
+                    ds,
+                    DualStackDecision::FailFirst | DualStackDecision::FailSecond
+                ));
+            } else {
+                assert!(ds == DualStackDecision::CombineBoth);
+                match (v4, v6) {
+                    (CachedFamilyState::Negative, CachedFamilyState::Negative) => {
+                        assert!(decision == CachedDualStackDecision::AuthoritativeEmpty);
+                    }
+                    (CachedFamilyState::Positive, CachedFamilyState::Negative) => {
+                        assert!(decision == CachedDualStackDecision::V4Only);
+                    }
+                    (CachedFamilyState::Negative, CachedFamilyState::Positive) => {
+                        assert!(decision == CachedDualStackDecision::V6Only);
+                    }
+                    (CachedFamilyState::Positive, CachedFamilyState::Positive) => {
+                        assert!(decision == CachedDualStackDecision::V4ThenV6);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        CacheFamilyOrder::Ipv6First => {
+            let ds = combine_dual_stack_decision(to_ds(v6), to_ds(v4));
+            if v4 == CachedFamilyState::Miss || v6 == CachedFamilyState::Miss {
+                assert!(decision == CachedDualStackDecision::CacheMiss);
+                assert!(matches!(
+                    ds,
+                    DualStackDecision::FailFirst | DualStackDecision::FailSecond
+                ));
+            } else {
+                assert!(ds == DualStackDecision::CombineBoth);
+                match (v6, v4) {
+                    (CachedFamilyState::Negative, CachedFamilyState::Negative) => {
+                        assert!(decision == CachedDualStackDecision::AuthoritativeEmpty);
+                    }
+                    (CachedFamilyState::Positive, CachedFamilyState::Negative) => {
+                        assert!(decision == CachedDualStackDecision::V6Only);
+                    }
+                    (CachedFamilyState::Negative, CachedFamilyState::Positive) => {
+                        assert!(decision == CachedDualStackDecision::V4Only);
+                    }
+                    (CachedFamilyState::Positive, CachedFamilyState::Positive) => {
+                        assert!(decision == CachedDualStackDecision::V6ThenV4);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}

@@ -38,6 +38,12 @@ mod metrics {
 }
 #[cfg(feature = "concurrency")]
 pub mod concurrency;
+#[cfg(feature = "concurrency")]
+mod resolver;
+#[cfg(feature = "concurrency")]
+#[allow(dead_code)]
+#[path = "../../../src/server/tun_dispatch/batch.rs"]
+mod tun_batch;
 
 #[cfg(kani)]
 #[allow(dead_code)]

@@ -33,6 +33,9 @@ ip_strategy = "ipv6_first"
 query_timeout_secs = 3
 max_concurrent_lookups = 128
 use_hosts_file = true
+cache_max_entries = 4096
+cache_max_ttl_secs = 300
+cache_negative_ttl_secs = 30
 # Custom CA bundle for encrypted DNS upstreams (DoT / DoH / DoQ).
 # ca_cert_path = "/etc/masque/certs/dns-ca.crt"
 # Custom upstreams must use IP literals (optionally `#<server_name>` for TLS).

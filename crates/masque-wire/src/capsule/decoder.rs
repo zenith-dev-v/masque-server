@@ -31,6 +31,90 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameSplitError {
+    Incomplete,
+    Overflow,
+    TooLarge { length: u64, max: usize },
+}
+
+impl FrameSplitError {
+    fn into_decode_error(self) -> DecodeError {
+        match self {
+            Self::Incomplete => DecodeError::Incomplete,
+            Self::Overflow => DecodeError::Malformed("capsule length overflows usize".into()),
+            Self::TooLarge { length, max } => DecodeError::TooLarge { length, max },
+        }
+    }
+}
+
+trait CapsuleBuffer {
+    fn len(&self) -> usize;
+    fn as_slice(&self) -> &[u8];
+    fn extend_bytes(&mut self, data: &[u8]);
+    fn compact_prefix(&mut self, consumed: usize);
+}
+
+impl CapsuleBuffer for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        Vec::as_slice(self)
+    }
+
+    fn extend_bytes(&mut self, data: &[u8]) {
+        self.extend_from_slice(data);
+    }
+
+    fn compact_prefix(&mut self, consumed: usize) {
+        let remaining = self.len() - consumed;
+        if remaining > 0 {
+            self.copy_within(consumed.., 0);
+        }
+        self.truncate(remaining);
+    }
+}
+
+fn compact_buffer_if_needed<B: CapsuleBuffer>(
+    buf: &mut B,
+    consumed: &mut usize,
+    compact_threshold: usize,
+) {
+    // Drop the already-decoded prefix before appending, rather than
+    // memmoving the remainder after every single capsule.
+    if *consumed > 0 && (*consumed >= compact_threshold || *consumed == buf.len()) {
+        buf.compact_prefix(*consumed);
+        *consumed = 0;
+    }
+}
+
+fn decode_raw_into<B: CapsuleBuffer>(
+    buf: &mut B,
+    consumed: &mut usize,
+    max_capsule_size: usize,
+    data: &[u8],
+    compact_threshold: usize,
+    mut on_frame: impl FnMut(u64, &[u8]),
+) -> Result<(), FrameSplitError> {
+    compact_buffer_if_needed(buf, consumed, compact_threshold);
+    buf.extend_bytes(data);
+
+    loop {
+        match try_split_one_frame(&buf.as_slice()[*consumed..], max_capsule_size) {
+            Ok((capsule_type, value, step)) => {
+                on_frame(capsule_type, value);
+                *consumed += step;
+            }
+            Err(FrameSplitError::Incomplete) => break,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
 /// Incremental capsule decoder.
 pub struct CapsuleDecoder {
     buf: Vec<u8>,
@@ -64,15 +148,19 @@ impl CapsuleDecoder {
     /// Returns a list of decoded frames. `Incomplete` data is buffered
     /// internally and will be re-tried on the next call.
     pub fn decode(&mut self, data: &[u8]) -> Result<Vec<CapsuleFrame>, DecodeError> {
-        // Drop the already-decoded prefix before appending, rather than
-        // memmoving the remainder after every single capsule.
-        if self.consumed > 0
-            && (self.consumed >= COMPACT_THRESHOLD || self.consumed == self.buf.len())
-        {
-            self.buf.drain(..self.consumed);
-            self.consumed = 0;
-        }
+        self.decode_with_compact_threshold(data, COMPACT_THRESHOLD)
+    }
 
+    fn compact_if_needed(&mut self, compact_threshold: usize) {
+        compact_buffer_if_needed(&mut self.buf, &mut self.consumed, compact_threshold);
+    }
+
+    pub(crate) fn decode_with_compact_threshold(
+        &mut self,
+        data: &[u8],
+        compact_threshold: usize,
+    ) -> Result<Vec<CapsuleFrame>, DecodeError> {
+        self.compact_if_needed(compact_threshold);
         self.buf.extend_from_slice(data);
         let mut frames = Vec::new();
 
@@ -90,6 +178,23 @@ impl CapsuleDecoder {
         Ok(frames)
     }
 
+    #[cfg_attr(not(kani), allow(dead_code))]
+    pub(crate) fn decode_raw_with_compact_threshold(
+        &mut self,
+        data: &[u8],
+        compact_threshold: usize,
+        on_frame: impl FnMut(u64, &[u8]),
+    ) -> Result<(), FrameSplitError> {
+        decode_raw_into(
+            &mut self.buf,
+            &mut self.consumed,
+            self.max_capsule_size,
+            data,
+            compact_threshold,
+            on_frame,
+        )
+    }
+
     /// Returns the number of buffered bytes not yet decoded.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.consumed
@@ -102,19 +207,20 @@ impl Default for CapsuleDecoder {
     }
 }
 
-/// Try to decode one capsule from `buf`. Returns `(frame, bytes_consumed)`.
-pub(crate) fn try_decode_one(
+/// Try to split one capsule TLV from `buf` without allocating or formatting errors.
+/// Returns `(capsule_type, value_slice, bytes_consumed)`.
+pub(crate) fn try_split_one_frame(
     buf: &[u8],
     max_capsule_size: usize,
-) -> Result<(CapsuleFrame, usize), DecodeError> {
+) -> Result<(u64, &[u8], usize), FrameSplitError> {
     // Parse Type varint
-    let (capsule_type, tlen) = varint::decode(buf).map_err(|_| DecodeError::Incomplete)?;
+    let (capsule_type, tlen) = varint::decode(buf).map_err(|_| FrameSplitError::Incomplete)?;
 
     // Parse Length varint
-    let (length, llen) = varint::decode(&buf[tlen..]).map_err(|_| DecodeError::Incomplete)?;
+    let (length, llen) = varint::decode(&buf[tlen..]).map_err(|_| FrameSplitError::Incomplete)?;
 
     if length > max_capsule_size as u64 {
-        return Err(DecodeError::TooLarge {
+        return Err(FrameSplitError::TooLarge {
             length,
             max: max_capsule_size,
         });
@@ -123,14 +229,22 @@ pub(crate) fn try_decode_one(
     let header_len = tlen + llen;
     let total_len = header_len
         .checked_add(length as usize)
-        .ok_or_else(|| DecodeError::Malformed("capsule length overflows usize".into()))?;
+        .ok_or(FrameSplitError::Overflow)?;
 
     if buf.len() < total_len {
-        return Err(DecodeError::Incomplete);
+        return Err(FrameSplitError::Incomplete);
     }
 
-    let value = &buf[header_len..total_len];
+    Ok((capsule_type, &buf[header_len..total_len], total_len))
+}
 
+/// Try to decode one capsule from `buf`. Returns `(frame, bytes_consumed)`.
+pub(crate) fn try_decode_one(
+    buf: &[u8],
+    max_capsule_size: usize,
+) -> Result<(CapsuleFrame, usize), DecodeError> {
+    let (capsule_type, value, total_len) =
+        try_split_one_frame(buf, max_capsule_size).map_err(FrameSplitError::into_decode_error)?;
     let frame = parse_capsule_value(capsule_type, value)?;
     Ok((frame, total_len))
 }
@@ -702,4 +816,154 @@ mod tests {
         );
         assert_eq!(decoder.buffered(), wire.len());
     }
+}
+
+#[cfg(kani)]
+struct FixedCapsuleBuf<const N: usize> {
+    data: [u8; N],
+    len: usize,
+}
+
+#[cfg(kani)]
+impl<const N: usize> Default for FixedCapsuleBuf<N> {
+    fn default() -> Self {
+        Self {
+            data: [0u8; N],
+            len: 0,
+        }
+    }
+}
+
+#[cfg(kani)]
+impl<const N: usize> CapsuleBuffer for FixedCapsuleBuf<N> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+
+    fn extend_bytes(&mut self, data: &[u8]) {
+        let end = self.len + data.len();
+        assert!(end <= N);
+        self.data[self.len..end].copy_from_slice(data);
+        self.len = end;
+    }
+
+    fn compact_prefix(&mut self, consumed: usize) {
+        let remaining = self.len - consumed;
+        if remaining > 0 {
+            self.data.copy_within(consumed..self.len, 0);
+        }
+        self.len = remaining;
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn production_capsule_decoder_split_and_compaction() {
+    let type1: u8 = if kani::any() {
+        CAPSULE_DATAGRAM as u8
+    } else {
+        let t: u8 = kani::any();
+        kani::assume((0x20..=0x3f).contains(&t));
+        t
+    };
+    let p1: u8 = kani::any();
+
+    let type2: u8 = if kani::any() {
+        CAPSULE_DATAGRAM as u8
+    } else {
+        let t: u8 = kani::any();
+        kani::assume((0x20..=0x3f).contains(&t));
+        t
+    };
+
+    // Fixed 5-byte two-capsule wire: non-empty 1-byte payload followed by 0-byte payload.
+    let wire = [type1, 1, p1, type2, 0];
+    let split: usize = kani::any();
+    kani::assume(split <= wire.len());
+    let threshold: usize = if kani::any() { 3 } else { 4 };
+
+    let mut buf = FixedCapsuleBuf::<5>::default();
+    let mut consumed = 0usize;
+    let mut count = 0usize;
+    let mut got_type = [0u64; 2];
+    let mut got_len = [0usize; 2];
+    let mut got_byte = [0u8; 2];
+    let mut record = |capsule_type: u64, value: &[u8]| {
+        assert!(count < 2);
+        got_type[count] = capsule_type;
+        got_len[count] = value.len();
+        if value.len() == 1 {
+            got_byte[count] = value[0];
+        }
+        count += 1;
+    };
+
+    let first = decode_raw_into(
+        &mut buf,
+        &mut consumed,
+        2,
+        &wire[..split],
+        threshold,
+        &mut record,
+    );
+    assert!(first.is_ok());
+    assert!(consumed <= buf.len());
+    let second = decode_raw_into(
+        &mut buf,
+        &mut consumed,
+        2,
+        &wire[split..],
+        threshold,
+        &mut record,
+    );
+    assert!(second.is_ok());
+    assert!(consumed <= buf.len());
+    assert!(buf.len() - consumed == 0);
+    assert!(count == 2);
+
+    assert!(got_type[0] == u64::from(type1));
+    assert!(got_len[0] == 1);
+    assert!(got_byte[0] == p1);
+    assert!(got_type[1] == u64::from(type2));
+    assert!(got_len[1] == 0);
+
+    compact_buffer_if_needed(&mut buf, &mut consumed, threshold);
+    assert!(consumed == 0);
+    assert!(buf.len() == 0);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn production_capsule_decoder_rejects_oversize_header() {
+    let capsule_type: u8 = kani::any();
+    kani::assume(capsule_type <= 0x3f);
+    let max_size: usize = kani::any();
+    kani::assume(max_size <= 3);
+    let declared_len: u8 = kani::any();
+    kani::assume(usize::from(declared_len) > max_size && declared_len <= 63);
+    let wire = [capsule_type, declared_len];
+    let split: usize = kani::any();
+    kani::assume(split < wire.len());
+
+    let mut decoder = CapsuleDecoder::with_max_capsule_size(max_size);
+    let prefix = decoder.decode_raw_with_compact_threshold(&wire[..split], 16, |_, _| {
+        panic!();
+    });
+    assert!(prefix.is_ok());
+    let err = decoder.decode_raw_with_compact_threshold(&wire[split..], 16, |_, _| {
+        panic!();
+    });
+    assert!(matches!(
+        err,
+        Err(FrameSplitError::TooLarge { length, max })
+            if length == u64::from(declared_len) && max == max_size
+    ));
+    assert!(decoder.consumed <= decoder.buf.len());
+    assert!(decoder.buffered() == wire.len());
 }

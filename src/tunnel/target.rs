@@ -53,6 +53,43 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
+    pub(crate) fn from_snapshot(
+        addresses: Vec<SocketAddr>,
+        policy: &TargetPolicy,
+    ) -> Result<Self, TargetSetupFailure> {
+        // A resolver can repeat records. Removing duplicates avoids launching two
+        // identical TCP attempts without changing the resolver's family order.
+        let mut unique = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            if !unique.contains(&address) {
+                unique.push(address);
+            }
+        }
+        if unique.is_empty() {
+            return Err(TargetSetupFailure {
+                status: 502,
+                reason: "target DNS resolution returned no addresses".into(),
+                proxy_status: Some("masque; error=dns_error"),
+            });
+        }
+
+        // Unspecified destinations are not remote targets: some kernels route
+        // them to loopback, bypassing a CIDR deny for 127.0.0.0/8 or ::1/128.
+        // Reject them even with an unrestricted policy, including mapped IPv4
+        // spellings and every address in a DNS snapshot, before opening a socket.
+        if !unique.iter().all(|address| {
+            !address.ip().to_canonical().is_unspecified() && policy.is_allowed(address.ip())
+        }) {
+            return Err(TargetSetupFailure {
+                status: 403,
+                reason: "target denied by policy".into(),
+                proxy_status: Some("masque; error=destination_ip_prohibited"),
+            });
+        }
+
+        Ok(Self { addresses: unique })
+    }
+
     pub(crate) fn into_addresses(self) -> Vec<SocketAddr> {
         self.addresses
     }
@@ -123,37 +160,7 @@ where
         }
     };
 
-    // A resolver can repeat records. Removing duplicates avoids launching two
-    // identical TCP attempts without changing the resolver's family order.
-    let mut unique = Vec::with_capacity(addresses.len());
-    for address in addresses {
-        if !unique.contains(&address) {
-            unique.push(address);
-        }
-    }
-    if unique.is_empty() {
-        return Err(TargetSetupFailure {
-            status: 502,
-            reason: "target DNS resolution returned no addresses".into(),
-            proxy_status: Some("masque; error=dns_error"),
-        });
-    }
-
-    // Unspecified destinations are not remote targets: some kernels route
-    // them to loopback, bypassing a CIDR deny for 127.0.0.0/8 or ::1/128.
-    // Reject them even with an unrestricted policy, including mapped IPv4
-    // spellings and every address in a DNS snapshot, before opening a socket.
-    if !unique.iter().all(|address| {
-        !address.ip().to_canonical().is_unspecified() && policy.is_allowed(address.ip())
-    }) {
-        return Err(TargetSetupFailure {
-            status: 403,
-            reason: "target denied by policy".into(),
-            proxy_status: Some("masque; error=destination_ip_prohibited"),
-        });
-    }
-
-    Ok(ResolvedTarget { addresses: unique })
+    ResolvedTarget::from_snapshot(addresses, policy)
 }
 
 #[cfg(test)]

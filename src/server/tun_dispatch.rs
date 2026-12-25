@@ -21,15 +21,34 @@ use crate::routing::{Http2TunRoute, RouteTarget, RoutingSnapshot, TunnelOwner};
 use crate::tun::{self, TunManager, TunRecvBatch};
 use crate::tunnel::ip_scope::{ConnectIpScope, RouteAdvertisementError};
 
-pub(super) struct ForwardedTunBatch {
-    pub(super) packets: std::vec::IntoIter<(TunnelOwner, Bytes)>,
-    pub(super) _slots: OwnedSemaphorePermit,
+mod batch;
+
+pub(crate) use self::batch::{
+    BatchSink, ForwardedBatch, PendingBatch, PermitGuard, SlotPool, drain_forwarded_batches,
+    flush_batches, stage_packet,
+};
+
+pub(super) type ForwardedTunBatch = ForwardedBatch<(TunnelOwner, Bytes), OwnedSemaphorePermit>;
+pub(super) type PendingTunBatch = PendingBatch<(TunnelOwner, Bytes), OwnedSemaphorePermit>;
+
+impl PermitGuard for OwnedSemaphorePermit {
+    fn merge_permit(&mut self, other: Self) {
+        self.merge(other);
+    }
 }
 
-#[derive(Default)]
-pub(super) struct PendingTunBatch {
-    pub(super) packets: Vec<(TunnelOwner, Bytes)>,
-    pub(super) slots: Option<OwnedSemaphorePermit>,
+impl SlotPool for Arc<Semaphore> {
+    type Guard = OwnedSemaphorePermit;
+
+    fn try_acquire_slot(&self) -> Option<Self::Guard> {
+        Arc::clone(self).try_acquire_owned().ok()
+    }
+}
+
+impl<T> BatchSink<T> for WakeSender<T> {
+    fn try_send_batch(&self, item: T) -> Result<(), T> {
+        self.try_send(item).map_err(|error| error.into_inner())
+    }
 }
 
 pub(super) enum IpLeaseError {
@@ -382,47 +401,26 @@ pub(super) fn stage_forwarded_tun_packet(
     pending: &mut [PendingTunBatch],
     on_drop: impl FnOnce(usize, usize),
 ) {
-    let Ok(permit) = Arc::clone(&tun_slots[shard]).try_acquire_owned() else {
-        on_drop(shard, 1);
-        return;
-    };
-    // Only H3 routes reach this queue. The owning shard still validates
-    // that the connection and tunnel are live before handing the frame to QUIC.
-    let Ok(header) = crate::datagram::DatagramHeader::new(owner.stream_id) else {
-        on_drop(shard, 1);
-        return;
-    };
-    let batch = &mut pending[shard];
-    if let Some(slots) = &mut batch.slots {
-        slots.merge(permit);
-    } else {
-        batch.slots = Some(permit);
-    }
-    batch
-        .packets
-        .push((owner, Bytes::from(header.encode(packet))));
+    stage_packet(
+        tun_slots,
+        shard,
+        pending,
+        || {
+            // Only H3 routes reach this queue. The owning shard still validates
+            // that the connection and tunnel are live before handing the frame to QUIC.
+            let header = crate::datagram::DatagramHeader::new(owner.stream_id).ok()?;
+            Some((owner, Bytes::from(header.encode(packet))))
+        },
+        on_drop,
+    );
 }
 
 pub(super) fn flush_pending_tun_batches(
     tun_tx: &[WakeSender<ForwardedTunBatch>],
     pending: &mut [PendingTunBatch],
-    mut on_drop: impl FnMut(usize, usize),
+    on_drop: impl FnMut(usize, usize),
 ) {
-    for (shard, batch) in pending.iter_mut().enumerate() {
-        if let Some(slots) = batch.slots.take() {
-            let packets = std::mem::take(&mut batch.packets).into_iter();
-            let count = packets.len();
-            if tun_tx[shard]
-                .try_send(ForwardedTunBatch {
-                    packets,
-                    _slots: slots,
-                })
-                .is_err()
-            {
-                on_drop(shard, count);
-            }
-        }
-    }
+    flush_batches(tun_tx, pending, on_drop);
 }
 
 pub(super) fn dispatch_tun_targets(

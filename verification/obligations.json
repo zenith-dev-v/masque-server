@@ -246,7 +246,7 @@
         "production_retry_fields",
         "verification/models/Authorization.spthy"
       ],
-      "scope": "Authenticated plaintext fields are symbolic. Real BoringSSL validation is covered by runtime tests. The model slot covers one lifetime. The closed model has no adversary or network."
+      "scope": "Authenticated plaintext fields are symbolic. Real BoringSSL validation is covered by runtime tests. The model slot covers one lifetime. Retry token binding is checked both in the closed slot model and in a Dolev-Yao symmetric-encryption public-network model with source-binding relaxation."
     },
     {
       "id": "retry.invocations",
@@ -594,9 +594,12 @@
       "evidence": [
         "production_capsule_split",
         "production_ip_control_limits",
+        "production_capsule_decoder_split_and_compaction",
+        "production_capsule_decoder_rejects_oversize_header",
+        "production_datagram_capsules_full_split",
         "verification/models/Lifecycle.lean"
       ],
-      "scope": "Kani checks the production body-fragment consumption step and control type limits. Lean proves list-fold composition only. Lifecycle.lean has no CapsuleDecoder state machine. H2/H3 suites include fixed and seeded fragmentation of the same wire fixture."
+      "scope": "Kani proves the bounded DatagramCapsulesCore split/oversize state machine over zero-heap FixedValueBuf<2> (4-byte [capsule_type, 2, p0, p1] arbitrary-split payloads, type 0x00 and unknown 0x20..=0x3f, limits 0..=2, single-closure path), CapsuleDecoder raw split equivalence and compaction threshold invariants over zero-heap FixedCapsuleBuf<5> (fixed 5-byte two-capsule [type1, 1, p1, type2, 0] wire), and Vec-backed oversize header rejection and multi-byte body-fragment consumption (production_capsule_decoder_rejects_oversize_header, production_capsule_split) plus control type limits. Lean proves list-fold composition only. H2/H3 suites include fixed and seeded fragmentation of the same wire fixture."
     },
     {
       "id": "request.headers.syntax",
@@ -820,15 +823,19 @@
         "HTTP/2",
         "HTTP/3"
       ],
-      "precondition": "A domain resolves to candidate socket addresses.",
-      "outcome": "Use one DNS snapshot for filtering and dialing.",
+      "precondition": "A domain resolves to candidate socket addresses (fresh or from the shared DNS cache).",
+      "outcome": "Use one DNS snapshot for filtering and dialing, and re-check caller policy on every cache hit before opening a socket.",
       "owner": "resolver",
       "implementation": "src/tunnel/target.rs",
       "tests": [
-        "one_dns_snapshot_is_used_for_policy_and_connect"
+        "one_dns_snapshot_is_used_for_policy_and_connect",
+        "shared_dns_cache_reuses_entries_across_transports_and_enforces_per_caller_policy"
       ],
-      "evidence": [],
-      "scope": "Resolver fixture with local endpoints."
+      "evidence": [
+        "verification/models/Authorization.spthy",
+        "verification/alignment.py"
+      ],
+      "scope": "Resolver fixture with local endpoints plus Tamarin caller-policy isolation lemma (with missing-policy relaxation falsified) anchored to ResolvedTarget::from_snapshot."
     },
     {
       "id": "uring.wake-dekker",
@@ -898,7 +905,7 @@
     },
     {
       "id": "dns.wire-codec",
-      "source": "RFC 1035 and RFC 6891",
+      "source": "RFC 1035, RFC 2181 §8, RFC 2308 §2.2/§3/§5, RFC 6891, and RFC 8020 §2",
       "strength": "MUST",
       "role": "resolver",
       "transport": [
@@ -906,7 +913,7 @@
         "HTTP/3"
       ],
       "precondition": "An upstream DNS response arrives for an encoded query.",
-      "outcome": "Enforce exact ID, QR flag, question match, bounded compression pointer traversal, acyclic bounded CNAME chains, fail-closed snapshot limits, and EDNS0 query framing.",
+      "outcome": "Enforce exact ID, QR flag, question match, bounded compression pointer traversal, acyclic bounded CNAME chains, fail-closed snapshot limits, EDNS0 query framing, RFC 2181 §8 high-bit TTL zeroing before any minimum calculation, and RFC 2308 §2.2/§3/§5 SOA-required negative TTL extraction scoped by label-boundary zone ancestry against the final negated target name.",
       "owner": "DNS wire codec",
       "implementation": "crates/masque-wire/src/dns.rs",
       "tests": [
@@ -914,16 +921,20 @@
         "follows_compressed_and_out_of_order_cname_chains",
         "rejects_compression_loops_and_cname_cycles",
         "handles_tc_bit_errors_and_validation_failures",
-        "rejects_answer_snapshot_exceeding_address_or_rr_limits"
+        "rejects_answer_snapshot_exceeding_address_or_rr_limits",
+        "extracts_rfc2308_soa_negative_ttl_for_nxdomain_and_nodata",
+        "normalizes_rfc2181_high_bit_ttls_before_min_for_all_record_types",
+        "validates_rfc2308_soa_zone_ancestry_for_nxdomain_nodata_and_cnames"
       ],
       "evidence": [
         "production_dns_header_validation",
         "production_dns_query_and_answer_roundtrip",
         "production_dns_name_pointer_bounds",
         "production_dns_snapshot_completeness",
-        "production_dns_cname_chain_bounds"
+        "production_dns_cname_chain_bounds",
+        "production_dns_soa_negative_ttl"
       ],
-      "scope": "Kani exhausts 0-12 byte headers, single-label A/AAAA query-to-question round-trips with 0-17 byte RDATA bounds, 0-4 byte wire name/pointer tails under bounded compression jumps, 0-4 record snapshot completeness limits, and 0-3 edge CNAME graph bounds. Production tests check compressed answers and the 64-address / 256-RR thresholds end-to-end."
+      "scope": "Kani exhausts 0-12 byte headers, single-label A/AAAA query-to-question round-trips with 0-17 byte RDATA bounds, 0-4 byte wire name/pointer tails under bounded compression jumps, 0-4 record snapshot completeness limits, 0-3 edge CNAME graph bounds, RFC 2181 §8 normalize_dns_ttl high-bit zeroing, combine_negative_ttl SOA-gating, label-boundary is_dns_zone_ancestor_of (0..=4 symbolic bytes), and minimal-packet RFC 2308 negative TTL extraction (root SOA and non-root matching/unrelated/pseudo-suffix SOA against x.a and xa, symbolic rr_ttl, minimum, rtype, rclass, rdlen, truncation). Production tests check compressed answers, same/parent/root/mixed-case/compressed SOA owners, unrelated-zone/child/pseudo-suffix rejection, cross-zone out-of-order CNAME chains, CNAME cycles on NXDOMAIN, missing/malformed SOA, NS referrals, orphan CNAMEs, high-bit TTL boundaries (0, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff) across A/AAAA/CNAME/SOA, and the 64-address / 256-RR thresholds end-to-end."
     },
     {
       "id": "dns.ip-strategy",
@@ -1016,9 +1027,10 @@
         "account_tunnel_quota_accounting",
         "account_shared_cap_consistency",
         "verification/rust/tests/concurrency.rs",
-        "verification/models/limits.smt2"
+        "verification/models/limits.smt2",
+        "verification/models/Authorization.spthy"
       ],
-      "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), quota_admit_step/quota_release_step bounds, and shared_account_cap_consistent symmetry/transitivity; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners) and immediate auth-reload Dekker wakeup synchronization; Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
+      "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), quota_admit_step/quota_release_step bounds, and shared_account_cap_consistent symmetry/transitivity; Tamarin models monotonic revocation epochs across disable-then-restore reloads (with stale-epoch relaxation falsified); Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners) and immediate auth-reload Dekker wakeup synchronization; Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
     },
     {
       "id": "ip.mtu.ptb-and-dplpmtud",
@@ -1073,6 +1085,63 @@
         "verification/models/limits.smt2"
       ],
       "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains including explicit RFC 4443 §2.4(e.2) Redirect type 137 suppression) and full symbolic addresses/gateways, total panic-freedom of encode_packet_too_big over arbitrary raw PacketTooBigPlan fields and slice bounds, compositional IPv4/IPv6 PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop, plus saturating/burst-bounded ptb_limiter_step, effective_h3_ip_mtu, validated_h3_ip_mtu (clamping dgram_max_writable_len by active PathStats::pmtu so unvalidated in-flight PMTU probe candidates cannot reach ConfirmedSufficient), validated_forwarding_h3_ip_mtu (bounding migrated-path forwarding MTU to verified_inner_mtu and verified_outer_mtu once probed and to QUIC's 1200-byte baseline while unverified/failed), effective_quic_write_caps / migrated_ordinary_outer_udp_cap / migrated_send_outer_udp_cap / max_dgram_payload_for_outer_udp_cap (proving ordinary QUIC serialization and BufferTooShort fallback caps on migrated paths never exceed verified_outer_mtu or 1200 B when unverified/failed, preventing multi-DATAGRAM coalescing overflow with front_probe_cap allowing extra space only for the next DATAGRAM ordinal), max_probable_h3_ip_mtu, 3-state DPLPMTUD IPv6 classification (ConfirmedSufficient/Probing/ConfirmedInsufficient via classify_h3_ipv6_mtu with symbolic PathMtuValidation forbidding unverified server-created migrated paths lacking native Pmtud from reaching ConfirmedSufficient solely from send ceiling), evaluate_migrated_probe_step, migrated_probe_loss_window_ms, and advance_probe_recheck_deadline_us (strict forward recheck timer progress before hard deadline), RFC 9484 §7.2 should_abort_h3_ipv6_tunnel, H2IpDrainState, validate_pmtud_max_probes, and should_revalidate_pmtu_on_migration helpers; Loom checks H2 FIN + control/PTB draining orderings; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests (plus isolated Linux real-TUN E2E with default accept_local=0 across Tokio and io_uring) verify native QUIC DATAGRAM and capsule PTB responses, non-local reverse PTB source selection, H3 IP capsule oversize separation, IPv6 min-MTU deferral while probing vs stream termination before 200 on initial and migrated 1200-byte blackhole paths/narrow paths/deadline expiry (5s cap), verified-MTU forwarding and outer-UDP coalescing caps with ICMP PTB and 16-packet bursts on intermediate-MTU migrated paths, secondary-path validation after a short initial challenge, ordinary DATAGRAM and STREAM traffic ahead of the independent probe, H2 FIN PTB draining, and PMTU migration revalidation."
+    },
+    {
+      "id": "dns.cache",
+      "source": "RFC 1035 §3.2.1, RFC 2181 §8, RFC 2308 §2.2/§3/§5, RFC 8020 §2, RFC 8484 §5.1, RFC 9110 §5.5, and project DNS cache bounds",
+      "strength": "MUST",
+      "role": "resolver",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "Async DNS resolution runs with cache_max_entries > 0 across one or more listeners.",
+      "outcome": "Normalize wire TTLs per RFC 2181 §8 (high bit -> 0) before min/Age calculation; parse HTTP/1.1 DoH response headers by bytes per RFC 9110 §5.5 so non-UTF-8 obs-text Age skips cache while preserving the valid answer (matching HTTP/2); subtract valid HTTP Age from DoH responses before local ceiling clamping while skipping cache on invalid/overflow/duplicate Age headers; clamp positive entries to min(remaining_ttl, cache_max_ttl_secs) and negative (NXDOMAIN/NODATA with valid label-boundary in-zone SOA only) entries to min(remaining_soa_ttl, cache_negative_ttl_secs); never cache unrelated-zone/missing/malformed SOA, NS referrals, orphan CNAMEs, zero/high-bit/expired TTLs, SERVFAIL, timeouts, truncation, or TooManyRecords; coalesce concurrent misses with cancel-safe leader replacement; bound LRU storage to cache_max_entries; enforce listener and account policies per caller after lookup.",
+      "owner": "resolver",
+      "implementation": "src/tunnel/resolver/cache.rs",
+      "tests": [
+        "positive_cache_hits_and_expires_at_clamped_ttl",
+        "zero_ttl_positive_and_negative_answers_bypass_cache",
+        "zero_ttl_response_invalidates_preexisting_cached_entry",
+        "negative_cache_covers_nxdomain_and_nodata_and_respects_disable",
+        "negative_cache_skips_nxdomain_without_soa_and_recovers",
+        "negative_cache_skips_malformed_soa_and_recovers",
+        "negative_cache_skips_ns_referral_without_soa_and_recovers",
+        "negative_cache_skips_orphan_cname_without_soa_and_recovers",
+        "negative_cache_rejects_unrelated_zone_soa_on_nodata_and_recovers",
+        "negative_cache_rejects_unrelated_zone_soa_on_nxdomain_and_recovers",
+        "negative_cache_rejects_pseudo_suffix_soa_and_recovers",
+        "negative_cache_validates_cross_zone_cname_final_target_soa",
+        "negative_cache_accepts_same_parent_and_root_zone_soa",
+        "positive_cache_treats_high_bit_rr_ttl_as_zero_and_recovers",
+        "negative_cache_treats_high_bit_soa_ttl_as_zero_and_recovers",
+        "positive_cache_zero_ttl_control_requeries_upstream",
+        "doh_age_parsing_and_clamping_order_follow_rfc8484",
+        "doh_h2_and_h1_subtract_http_age_for_positive_and_negative_cache",
+        "doh_h1_and_h2_non_utf8_age_preserves_answer_and_skips_cache",
+        "http1_header_parser_handles_non_utf8_age_and_enforces_framing",
+        "errors_and_incomplete_snapshots_are_never_cached",
+        "cache_disabled_and_lru_eviction_honor_bounds",
+        "in_flight_coalescing_handles_leader_cancel_and_warm_cache_bypasses_permits",
+        "in_flight_waiter_never_loses_wakeup_across_rapid_completions",
+        "shared_dns_cache_reuses_entries_across_transports_and_enforces_per_caller_policy",
+        "dns_coalesce_single_flight_and_cache_publication",
+        "dns_coalesce_leader_cancel_wakes_and_elects_replacement",
+        "dns_coalesce_zero_ttl_invalidates_stale_and_never_caches",
+        "dns_coalesce_error_and_incomplete_never_cached_and_propagate",
+        "dns_coalesce_in_flight_cap_and_follower_drop_safety"
+      ],
+      "evidence": [
+        "verification/models/DnsCache.lean",
+        "dns_cache_ttl_clamping_and_zero_bypass",
+        "dns_cache_lru_bounds_and_expiry",
+        "dns_cache_lru_matches_reference_oracle",
+        "dns_cache_fast_path_and_dual_stack_consistency",
+        "verification/models/limits.smt2",
+        "verification/models/Authorization.spthy",
+        "verification/rust/tests/concurrency.rs"
+      ],
+      "scope": "Lean 4 proves 26 unbounded theorems over RFC 2181 §8 high-bit TTL zeroing, RFC 8484 §5.1 DoH HTTP Age subtraction before ceiling clamping (including invalid/expired bypass and the 600/250/300 and 60/60/300 witnesses), RFC 2308 §2.2/§3/§5 SOA zone-ancestry-gated negative TTL folding (unrelated SOA never caches), arbitrary-trace LRU well-formedness, expiry, zero-TTL invalidation, tail eviction, and dual-stack fast-path fail-closed gating. Kani exhausts normalize_ttl_secs, apply_http_age_to_ttl, merge_http_age_header, bounded parse_http_age_value (0..=3 ASCII bytes plus u32 overflow boundaries at unwind(12)), effective_positive_ttl_secs, effective_negative_ttl_secs (rejecting None), and resolve_cached_dual_stack against combine_dual_stack_decision, checks LruTable structural invariants, and proves lockstep equivalence to a 2-slot reference oracle over max_entries in 0..=2 with 3 symbolic insert/get/remove operations over zero-heap fixed storage and u8 timestamps. Loom checks 5 single-lock CoalesceCache schedules (single-flight publication, leader cancellation/re-election, zero-TTL invalidation, error propagation, and in_flight cap/follower drop). Z3 checks TTL normalization, Age subtraction, SOA zone-match-gated negative caching, capacity conservation, dual-stack in-flight bounds, and CNAME+SOA TTL arithmetic. Tamarin proves per-caller policy preservation on cache hits (with AST anchor on ResolvedTarget::from_snapshot). Tokio tests cover live H2/H1 DoH Age subtraction (absent, <, =, >, invalid, overflow, duplicate, non-UTF-8 obs-text, and TTL=600/Age=250/cap=300 clamping order), HTTP/1.1 byte-oriented header framing, recovery after unrelated/pseudo-suffix/missing/malformed SOA, cross-zone CNAME final-target SOA checks, NS referrals, orphan CNAMEs, high-bit RR/SOA TTLs, watch-based wakeups, expiry, zero-TTL invalidation, negative caching, fail-closed partial snapshots, LRU eviction, leader cancellation, and permit bypass; H2+H3 integration verifies cross-transport reuse with per-caller ACL checks."
     },
     {
       "id": "udp.bind.protocol",
@@ -1242,6 +1311,19 @@
       "scope": "bounded worker and async task cancellation"
     },
     {
+      "source": "src/tunnel/resolver/coalesce.rs",
+      "component": "SharedDnsCache / CoalesceCache",
+      "contract": "Single-lock bounded LRU cache and in-flight coalescing using tokio::sync::watch in production (eliminating Notify lost-wakeup races); zero-TTL invalidation, non-caching of errors/incomplete snapshots, cancel-safe leader re-election via Arc::ptr_eq, bounded in-flight tracking, and follower drop safety.",
+      "tests": [
+        "dns_coalesce_single_flight_and_cache_publication",
+        "dns_coalesce_leader_cancel_wakes_and_elects_replacement",
+        "dns_coalesce_zero_ttl_invalidates_stale_and_never_caches",
+        "dns_coalesce_error_and_incomplete_never_cached_and_propagate",
+        "dns_coalesce_in_flight_cap_and_follower_drop_safety"
+      ],
+      "scope": "bounded Loom over production src/tunnel/resolver/coalesce.rs and cache_core.rs (max_threads=3, preemption_bound=2) plus Tokio rapid-race watch wakeup tests"
+    },
+    {
       "source": "src/tunnel/udp.rs",
       "component": "EarlyUdpBudget",
       "contract": "Shared setup-time buffering budget across pending UDP streams.",
@@ -1263,9 +1345,13 @@
     {
       "source": "src/server/tun_dispatch.rs",
       "component": "ForwardedTunBatch / PendingTunBatch",
-      "contract": "Cross-shard packet permits follow the queued batch.",
-      "tests": [],
-      "scope": "Cross-shard RAII carrier. Namespace integration exercises delivery. No independent all-schedules permit proof."
+      "contract": "Cross-shard packet permits follow the queued batch across staging, flushing, partial draining, full-sink drops, invalid headers, and receiver shutdown.",
+      "tests": [
+        "forwarded_tun_batch_permits_conserved_under_partial_drain_and_backpressure",
+        "forwarded_tun_batch_permits_reclaimed_on_receiver_shutdown",
+        "forwarded_tun_batch_invalid_packet_and_full_sink_release_permits"
+      ],
+      "scope": "bounded Loom over production src/server/tun_dispatch/batch.rs (max_threads=3, preemption_bound=2) and namespace integration tests"
     },
     {
       "source": "src/metrics.rs",

@@ -223,6 +223,9 @@ struct DnsSummary {
     query_timeout_secs: u64,
     max_concurrent_lookups: usize,
     use_hosts_file: bool,
+    cache_max_entries: usize,
+    cache_max_ttl_secs: u64,
+    cache_negative_ttl_secs: u64,
     upstream_count: usize,
     upstream_protocols: Vec<&'static str>,
     custom_ca_configured: bool,
@@ -365,6 +368,9 @@ pub fn collect(
                 query_timeout_secs: config.dns.query_timeout_secs,
                 max_concurrent_lookups: config.dns.max_concurrent_lookups,
                 use_hosts_file: config.dns.use_hosts_file,
+                cache_max_entries: config.dns.cache_max_entries,
+                cache_max_ttl_secs: config.dns.cache_max_ttl_secs,
+                cache_negative_ttl_secs: config.dns.cache_negative_ttl_secs,
                 upstream_count: config.dns.upstreams.len(),
                 upstream_protocols: config
                     .dns

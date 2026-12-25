@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 
+use super::cache_core::{HttpAge, apply_http_age_to_ttl, merge_http_age_header};
 use crate::config::{DnsProtocol, DnsUpstream};
 use crate::dns::{
     DnsResponse, DnsWireError, MAX_DNS_TCP_MESSAGE, MAX_DNS_UDP_PACKET, RecordType,
@@ -224,6 +225,17 @@ fn decode_dns_response(
         }
         other => ExchangeError::Io(io::Error::new(ErrorKind::InvalidData, other)),
     })
+}
+
+fn decode_doh_response(
+    packet: &[u8],
+    host: &str,
+    qtype: RecordType,
+    http_age: HttpAge,
+) -> Result<DnsResponse, ExchangeError> {
+    let mut response = decode_dns_response(packet, 0, host, qtype)?;
+    response.min_ttl = apply_http_age_to_ttl(response.min_ttl, http_age);
+    Ok(response)
 }
 
 fn bind_addr_for(peer: SocketAddr) -> SocketAddr {
@@ -461,6 +473,12 @@ async fn send_h2_doh_query(
         .into());
     }
 
+    let mut http_age: Option<HttpAge> = None;
+    for value in response.headers().get_all(http::header::AGE) {
+        http_age = merge_http_age_header(http_age, value.to_str().ok());
+    }
+    let http_age = http_age.unwrap_or(HttpAge::Seconds(0));
+
     let mut body = response.into_body();
     let mut payload = Vec::new();
     while let Some(chunk) = body.data().await {
@@ -473,7 +491,7 @@ async fn send_h2_doh_query(
         payload.extend_from_slice(&chunk);
         let _ = body.flow_control().release_capacity(chunk.len());
     }
-    decode_dns_response(&payload, 0, host, qtype)
+    decode_doh_response(&payload, host, qtype, http_age)
 }
 
 async fn send_h1_doh_query<S>(
@@ -531,41 +549,12 @@ where
             "incomplete DoH HTTP/1.1 response headers",
         )
     })?;
-    let headers_str = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "non-UTF8 DoH HTTP/1.1 headers"))?;
-    let mut lines = headers_str.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_ascii_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid HTTP/1.1 status line"))?;
-    if status_code != 200 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("DoH server returned HTTP {status_code}"),
-        )
-        .into());
-    }
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
+    let meta = parse_http1_response_headers(&raw[..header_end])?;
 
     let raw_body = &raw[header_end + 4..];
-    let body = if chunked {
+    let body = if meta.chunked {
         decode_http1_chunked(raw_body)?
-    } else if let Some(len) = content_length {
+    } else if let Some(len) = meta.content_length {
         if len > MAX_DNS_TCP_MESSAGE || raw_body.len() < len {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -585,7 +574,199 @@ where
         raw_body.to_vec()
     };
 
-    decode_dns_response(&body, 0, host, qtype)
+    decode_doh_response(&body, host, qtype, meta.http_age)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Http1ResponseMeta {
+    content_length: Option<usize>,
+    chunked: bool,
+    http_age: HttpAge,
+}
+
+#[inline]
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[inline]
+fn is_http_field_value_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80
+}
+
+#[inline]
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn parse_http1_status_line(line: &[u8]) -> io::Result<u16> {
+    if line.len() < 12 || !line.starts_with(b"HTTP/1.") || !line[7].is_ascii_digit() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid HTTP/1.1 status line",
+        ));
+    }
+    if line[8] != b' ' || !line[9..12].iter().all(u8::is_ascii_digit) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid HTTP/1.1 status line",
+        ));
+    }
+    if line.len() > 12
+        && (line[12] != b' ' || !line[13..].iter().copied().all(is_http_field_value_byte))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid HTTP/1.1 status line",
+        ));
+    }
+    let code = u16::from(line[9] - b'0') * 100
+        + u16::from(line[10] - b'0') * 10
+        + u16::from(line[11] - b'0');
+    Ok(code)
+}
+
+fn parse_http1_content_length(value: &[u8]) -> io::Result<usize> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid DoH HTTP/1.1 Content-Length header",
+        ));
+    }
+    let mut len: usize = 0;
+    for &byte in value {
+        len = len
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(usize::from(byte - b'0')))
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "overflowing DoH HTTP/1.1 Content-Length header",
+                )
+            })?;
+    }
+    Ok(len)
+}
+
+/// Parse HTTP/1.1 response headers by raw bytes per RFC 9110 §5.5 so `obs-text`
+/// octets in unrelated or `Age` headers never discard a valid DNS response.
+///
+/// Non-UTF-8 `Age` values map to `HttpAge::Invalid` (matching HTTP/2), causing
+/// the caller to skip caching while preserving the current answer.
+fn parse_http1_response_headers(header_bytes: &[u8]) -> io::Result<Http1ResponseMeta> {
+    let mut rest = header_bytes;
+    let status_end = rest
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(rest.len());
+    let status_line = &rest[..status_end];
+    let status_code = parse_http1_status_line(status_line)?;
+    if status_code != 200 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("DoH server returned HTTP {status_code}"),
+        ));
+    }
+    rest = if status_end < rest.len() {
+        &rest[status_end + 2..]
+    } else {
+        b""
+    };
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut http_age: Option<HttpAge> = None;
+
+    while !rest.is_empty() {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        rest = if line_end < rest.len() {
+            &rest[line_end + 2..]
+        } else {
+            b""
+        };
+
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "malformed DoH HTTP/1.1 header line",
+            ));
+        };
+        let name = &line[..colon];
+        let raw_value = &line[colon + 1..];
+        if name.is_empty() || !name.iter().copied().all(is_http_token_byte) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid DoH HTTP/1.1 header name",
+            ));
+        }
+        if !raw_value.iter().copied().all(is_http_field_value_byte) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid byte in DoH HTTP/1.1 header value",
+            ));
+        }
+        let value = trim_http_ows(raw_value);
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let parsed = parse_http1_content_length(value)?;
+            if content_length.is_some_and(|existing| existing != parsed) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "conflicting DoH HTTP/1.1 Content-Length headers",
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if value
+                .split(|&b| b == b',')
+                .any(|token| trim_http_ows(token).eq_ignore_ascii_case(b"chunked"))
+            {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"age") {
+            http_age = merge_http_age_header(http_age, std::str::from_utf8(value).ok());
+        }
+    }
+
+    Ok(Http1ResponseMeta {
+        content_length,
+        chunked,
+        http_age: http_age.unwrap_or(HttpAge::Seconds(0)),
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -830,4 +1011,74 @@ fn verify_peer_ip_san(peer_cert: Option<&[u8]>, expected_ip: IpAddr) -> io::Resu
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http1_header_parser_handles_non_utf8_age_and_enforces_framing() {
+        let valid = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nAge: 42\r\nContent-Length: 12\r\nConnection: close";
+        assert_eq!(
+            parse_http1_response_headers(valid).unwrap(),
+            Http1ResponseMeta {
+                content_length: Some(12),
+                chunked: false,
+                http_age: HttpAge::Seconds(42),
+            }
+        );
+
+        // RFC 9110 §5.5 obs-text (0xff) in Age skips cache without rejecting the response.
+        let non_utf8_age =
+            b"HTTP/1.1 200 OK\r\nAge: \xff\r\nContent-Length: 12\r\nConnection: close";
+        assert_eq!(
+            parse_http1_response_headers(non_utf8_age).unwrap(),
+            Http1ResponseMeta {
+                content_length: Some(12),
+                chunked: false,
+                http_age: HttpAge::Invalid,
+            }
+        );
+
+        // Non-UTF-8 obs-text in an unrelated header preserves a valid Age header.
+        let non_utf8_other =
+            b"HTTP/1.1 200 OK\r\nX-Note: \xfe\xff\r\nAge: 15\r\nTransfer-Encoding: gzip, chunked";
+        assert_eq!(
+            parse_http1_response_headers(non_utf8_other).unwrap(),
+            Http1ResponseMeta {
+                content_length: None,
+                chunked: true,
+                http_age: HttpAge::Seconds(15),
+            }
+        );
+
+        // Duplicate Age fails closed to Invalid without dropping the response.
+        let dup_age = b"HTTP/1.1 200 OK\r\nAge: 1\r\nAge: 2\r\nContent-Length: 12";
+        assert_eq!(
+            parse_http1_response_headers(dup_age).unwrap().http_age,
+            HttpAge::Invalid
+        );
+
+        // Malformed status lines, non-200, invalid names, CTL bytes, and bad/conflicting CL fail.
+        for bad in [
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0".as_slice(),
+            b"HTTP/2 200 OK\r\nContent-Length: 0".as_slice(),
+            b"HTTP/1.1 20 OK\r\nContent-Length: 0".as_slice(),
+            b"HTTP/1.1 200\tOK\r\nContent-Length: 0".as_slice(),
+            b"HTTP/1.1 200 OK\r\nNoColonHere".as_slice(),
+            b"HTTP/1.1 200 OK\r\nAge : 1".as_slice(),
+            b"HTTP/1.1 200 OK\r\nAge: 1\x00".as_slice(),
+            b"HTTP/1.1 200 OK\r\nAge: 1\x7f".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Bad: a\nb".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 12".as_slice(),
+        ] {
+            assert_eq!(
+                parse_http1_response_headers(bad).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+                "bad={bad:?}"
+            );
+        }
+    }
 }

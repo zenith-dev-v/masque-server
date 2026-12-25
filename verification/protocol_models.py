@@ -21,6 +21,15 @@ CASES = {
     "active_retry": ("ech_reachable", """
         [ Epoch(ctx,cert,key), Previous(ctx,old) ] --[ RetryConfig(ctx,old) ]->
         [ Epoch(ctx,cert,key), Previous(ctx,old) ]"""),
+    "no_resurrection_after_restore": ("revocation_reachable", """
+        [ Revoked(acct,old_ep) ] --[ AccountRestored(acct,old_ep,old_ep) ]->
+        [ !RestoredEpoch(acct,old_ep) ]"""),
+    "retry_net_binding": ("retry_net_reachable", """
+        [ !RetryKey(k), !NetListener(listener), In(attacker_source), In(senc(<orig_source,listener,cid>,k)) ]
+        --[ NetValidate(attacker_source,listener,cid) ]-> []"""),
+    "dns_cache_preserves_caller_policy": ("dns_cache_dial_reachable", """
+        [ !DnsCached(name,ip), Fr(~caller) ]
+        --[ DnsDialAllowed(~caller,name,ip) ]-> []"""),
 }
 
 
