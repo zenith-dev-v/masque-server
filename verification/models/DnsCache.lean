@@ -54,6 +54,67 @@ def foldRfc2308NegTtl (cnameTtl : Option Nat) (soa : Option (Nat × Nat)) : Opti
     | none => some soaEff
     | some c => some (min (normalizeDnsTtl c) soaEff)
 
+/-- Normalized DNS label list ordered from leftmost label to root (`[]` = `.`). -/
+abbrev DnsName := List Nat
+
+def isZoneAncestor (zone target : DnsName) : Bool :=
+  decide (zone <:+ target)
+
+def foldRfc2308ZoneNegTtl (target : DnsName) (cnameTtl : Option Nat) (soaZone : DnsName)
+    (soa : Option (Nat × Nat)) : Option Nat :=
+  if isZoneAncestor soaZone target then
+    foldRfc2308NegTtl cnameTtl soa
+  else
+    none
+
+theorem zone_ancestor_root_and_self (target : DnsName) :
+    isZoneAncestor [] target = true ∧ isZoneAncestor target target = true := by
+  simp [isZoneAncestor, List.nil_suffix]
+
+theorem zone_ancestor_parent (prefixLabels zone : DnsName) :
+    isZoneAncestor zone (prefixLabels ++ zone) = true := by
+  simp [isZoneAncestor, List.suffix_append]
+
+theorem zone_ancestor_rejects_unrelated_head (zLabel tLabel : Nat) (zoneRest : DnsName)
+    (hne : zLabel ≠ tLabel) :
+    isZoneAncestor (zLabel :: zoneRest) (tLabel :: zoneRest) = false := by
+  simp only [isZoneAncestor, decide_eq_false_iff_not]
+  intro hsuf
+  rcases hsuf with ⟨pre, hpre⟩
+  cases pre with
+  | nil =>
+    simp at hpre
+    exact hne hpre
+  | cons hd tl =>
+    have hlen := congrArg List.length hpre
+    simp at hlen
+    omega
+
+theorem rfc2308_unrelated_soa_never_caches (target : DnsName) (cnameTtl : Option Nat)
+    (soaZone : DnsName) (soa : Option (Nat × Nat)) (h : isZoneAncestor soaZone target = false) :
+    foldRfc2308ZoneNegTtl target cnameTtl soaZone soa = none := by
+  simp [foldRfc2308ZoneNegTtl, h]
+
+theorem rfc2308_valid_zone_soa_bounded (target : DnsName) (cnameTtl : Option Nat)
+    (soaZone : DnsName) (soaRrTtl soaMin eff : Nat)
+    (h : foldRfc2308ZoneNegTtl target cnameTtl soaZone (some (soaRrTtl, soaMin)) = some eff) :
+    isZoneAncestor soaZone target = true ∧
+    eff ≤ normalizeDnsTtl soaRrTtl ∧
+    eff ≤ normalizeDnsTtl soaMin := by
+  unfold foldRfc2308ZoneNegTtl at h
+  by_cases hz : isZoneAncestor soaZone target = true
+  · simp [hz, foldRfc2308NegTtl] at h
+    cases cnameTtl with
+    | none =>
+      simp at h
+      subst h
+      exact ⟨hz, by omega, by omega⟩
+    | some c =>
+      simp at h
+      subst h
+      exact ⟨hz, by omega, by omega⟩
+  · simp [hz] at h
+
 theorem normalize_dns_ttl_high_bit_zeroes (raw : Nat) :
     (raw > maxValidDnsTtl → normalizeDnsTtl raw = 0) ∧
     (raw ≤ maxValidDnsTtl → normalizeDnsTtl raw = raw) ∧
@@ -450,6 +511,11 @@ theorem candidates_fast_path_requires_no_prior_miss (ds : List CacheDecision) :
 #print axioms rfc2308_negative_ttl_le_all
 #print axioms rfc2308_missing_soa_never_produces_ttl
 #print axioms rfc2308_high_bit_rr_zeroes_negative_ttl
+#print axioms zone_ancestor_root_and_self
+#print axioms zone_ancestor_parent
+#print axioms zone_ancestor_rejects_unrelated_head
+#print axioms rfc2308_unrelated_soa_never_caches
+#print axioms rfc2308_valid_zone_soa_bounded
 #print axioms doh_age_invalid_or_expired_bypasses
 #print axioms doh_age_subtracted_before_cap
 #print axioms doh_age_subtracted_before_cap_example

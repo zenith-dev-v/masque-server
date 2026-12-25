@@ -2894,7 +2894,7 @@ mod tests {
 
     async fn spawn_doh_age_servers(
         dir: &std::path::Path,
-        responses: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+        responses: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>>,
     ) -> (
         std::path::PathBuf,
         SocketAddr,
@@ -2981,7 +2981,8 @@ mod tests {
                             let headers = ages.lock().unwrap().get(&name).cloned();
                             if let Some(vals) = headers {
                                 for v in vals {
-                                    builder = builder.header("age", v);
+                                    let hv = http::header::HeaderValue::from_bytes(&v).unwrap();
+                                    builder = builder.header(http::header::AGE, hv);
                                 }
                             }
                             let response = builder.body(()).unwrap();
@@ -3041,18 +3042,23 @@ mod tests {
                             if req_buf.len() >= pos + 4 + clen {
                                 let q = &req_buf[pos + 4..pos + 4 + clen];
                                 let (name, resp) = build_payload(q, &counts);
-                                let mut age_lines = String::new();
+                                let mut head = Vec::from(b"HTTP/1.1 200 OK\r\n".as_slice());
                                 let hdrs = ages.lock().unwrap().get(&name).cloned();
                                 if let Some(vals) = hdrs {
                                     for v in vals {
-                                        age_lines.push_str(&format!("Age: {v}\r\n"));
+                                        head.extend_from_slice(b"Age: ");
+                                        head.extend_from_slice(&v);
+                                        head.extend_from_slice(b"\r\n");
                                     }
                                 }
-                                let head = format!(
-                                    "HTTP/1.1 200 OK\r\n{age_lines}Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    resp.len()
+                                head.extend_from_slice(
+                                    format!(
+                                        "Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        resp.len()
+                                    )
+                                    .as_bytes(),
                                 );
-                                let _ = tls.write_all(head.as_bytes()).await;
+                                let _ = tls.write_all(&head).await;
                                 let _ = tls.write_all(&resp).await;
                                 let _ = tls.flush().await;
                                 break;
@@ -3069,38 +3075,42 @@ mod tests {
     #[tokio::test]
     async fn doh_h2_and_h1_subtract_http_age_for_positive_and_negative_cache() {
         let dir = ScratchDir::new("masque-doh-age");
-        let mut age_map = std::collections::HashMap::new();
+        let mut age_map: std::collections::HashMap<String, Vec<Vec<u8>>> =
+            std::collections::HashMap::new();
         for transport in ["h2", "h1"] {
-            age_map.insert(format!("lt-{transport}.example.test"), vec!["20".into()]);
+            age_map.insert(format!("lt-{transport}.example.test"), vec![b"20".to_vec()]);
             age_map.insert(
                 format!("clamp-{transport}.example.test"),
-                vec!["250".into()],
+                vec![b"250".to_vec()],
             );
-            age_map.insert(format!("eq-{transport}.example.test"), vec!["60".into()]);
-            age_map.insert(format!("gt-{transport}.example.test"), vec!["120".into()]);
+            age_map.insert(format!("eq-{transport}.example.test"), vec![b"60".to_vec()]);
+            age_map.insert(
+                format!("gt-{transport}.example.test"),
+                vec![b"120".to_vec()],
+            );
             age_map.insert(
                 format!("bad-{transport}.example.test"),
-                vec!["invalid".into()],
+                vec![b"invalid".to_vec()],
             );
             age_map.insert(
                 format!("ovf-{transport}.example.test"),
-                vec!["4294967296".into()],
+                vec![b"4294967296".to_vec()],
             );
             age_map.insert(
                 format!("dup-{transport}.example.test"),
-                vec!["1".into(), "2".into()],
+                vec![b"1".to_vec(), b"2".to_vec()],
             );
             age_map.insert(
                 format!("neg-lt-{transport}.example.test"),
-                vec!["20".into()],
+                vec![b"20".to_vec()],
             );
             age_map.insert(
                 format!("neg-eq-{transport}.example.test"),
-                vec!["60".into()],
+                vec![b"60".to_vec()],
             );
             age_map.insert(
                 format!("neg-gt-{transport}.example.test"),
-                vec!["120".into()],
+                vec![b"120".to_vec()],
             );
         }
         let (ca_path, h2_addr, h1_addr, counts, h2_task, h1_task) =
@@ -3403,5 +3413,179 @@ mod tests {
             build_custom_dns_response(q, 0, false, &[(1, 0, &[192, 0, 2, 1])], None)
         })
         .await;
+    }
+
+    fn build_soa_response_with_owner(
+        q: &[u8],
+        rcode: u8,
+        answers: &[(u16, u32, &[u8])],
+        owner: &[u8],
+    ) -> Vec<u8> {
+        let mut resp = build_custom_dns_response(q, rcode, false, answers, Some((120, 60)));
+        let owner_pos = resp.len() - 33;
+        assert_eq!(resp[owner_pos], 0);
+        resp.splice(owner_pos..=owner_pos, owner.iter().copied());
+        resp
+    }
+
+    #[tokio::test]
+    async fn doh_h1_and_h2_non_utf8_age_preserves_answer_and_skips_cache() {
+        let dir = ScratchDir::new("masque-doh-non-utf8-age");
+        let mut age_map = std::collections::HashMap::new();
+        for transport in ["h2", "h1"] {
+            age_map.insert(
+                format!("age-octet-{transport}.example.test"),
+                vec![vec![0xff]],
+            );
+        }
+        let (ca_path, h2_addr, h1_addr, counts, h2_task, h1_task) =
+            spawn_doh_age_servers(&dir.0, Arc::new(std::sync::Mutex::new(age_map))).await;
+
+        for (label, addr) in [("h2", h2_addr), ("h1", h1_addr)] {
+            let host = format!("age-octet-{label}.example.test");
+            let dns = DnsSection {
+                mode: DnsMode::Async,
+                ip_strategy: DnsIpStrategy::Ipv4Only,
+                use_hosts_file: false,
+                ca_cert_path: Some(ca_path.clone()),
+                upstreams: vec![format!("https://{addr}/dns-query#dns.example.test")],
+                ..DnsSection::default()
+            };
+            let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+            let first = resolver.lookup(host.clone(), 443).await.unwrap();
+            let second = resolver.lookup(host.clone(), 443).await.unwrap();
+            assert_eq!(
+                first[0].ip(),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                "{label}"
+            );
+            assert_eq!(
+                second[0].ip(),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+                "{label}"
+            );
+            assert_eq!(
+                counts.lock().unwrap().get(&host).copied(),
+                Some(2),
+                "{label}"
+            );
+        }
+
+        h2_task.abort();
+        h1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn negative_cache_rejects_unrelated_zone_soa_on_nodata_and_recovers() {
+        assert_requeries_and_recovers("sample.example.test", |q| {
+            build_soa_response_with_owner(q, 0, &[], b"\x05other\x04test\0")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_rejects_unrelated_zone_soa_on_nxdomain_and_recovers() {
+        assert_requeries_and_recovers("sample.example.test", |q| {
+            build_soa_response_with_owner(q, 3, &[], b"\x05other\x04test\0")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_rejects_pseudo_suffix_soa_and_recovers() {
+        assert_requeries_and_recovers("sample.example.test", |q| {
+            build_soa_response_with_owner(q, 3, &[], b"\x05ample\x04test\0")
+        })
+        .await;
+        assert_requeries_and_recovers("badexample.test", |q| {
+            build_soa_response_with_owner(q, 0, &[], b"\x07example\x04test\0")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_validates_cross_zone_cname_final_target_soa() {
+        for rcode in [3_u8, 0_u8] {
+            assert_requeries_and_recovers("alias.example.test", move |q| {
+                build_soa_response_with_owner(
+                    q,
+                    rcode,
+                    &[(5, 60, b"\x03dst\x05other\x04test\0")],
+                    b"\x07example\x04test\0",
+                )
+            })
+            .await;
+        }
+
+        // Control: SOA matching the CNAME final target zone (or root) caches normally.
+        for owner in [b"\x05other\x04test\0".as_slice(), b"\0".as_slice()] {
+            let owner = owner.to_vec();
+            let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+                build_soa_response_with_owner(
+                    q,
+                    3,
+                    &[(5, 60, b"\x03dst\x05other\x04test\0")],
+                    &owner,
+                )
+            })
+            .await;
+            let cfg = DnsSection {
+                mode: DnsMode::Async,
+                ip_strategy: DnsIpStrategy::Ipv4Only,
+                use_hosts_file: false,
+                upstreams: vec![format!("udp://{addr}")],
+                ..DnsSection::default()
+            };
+            let budget = ResolverBudget::from_config(&cfg).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    budget
+                        .connection()
+                        .lookup("alias.example.test".to_owned(), 443)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+            task.abort();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_cache_accepts_same_parent_and_root_zone_soa() {
+        for owner in [
+            b"\x06sample\x07example\x04test\0".as_slice(),
+            b"\x07EXAMPLE\x04TEST\0".as_slice(),
+            b"\0".as_slice(),
+        ] {
+            let owner = owner.to_vec();
+            let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+                build_soa_response_with_owner(q, 3, &[], &owner)
+            })
+            .await;
+            let cfg = DnsSection {
+                mode: DnsMode::Async,
+                ip_strategy: DnsIpStrategy::Ipv4Only,
+                use_hosts_file: false,
+                upstreams: vec![format!("udp://{addr}")],
+                ..DnsSection::default()
+            };
+            let budget = ResolverBudget::from_config(&cfg).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    budget
+                        .connection()
+                        .lookup("sample.example.test".to_owned(), 443)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+            task.abort();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
     }
 }

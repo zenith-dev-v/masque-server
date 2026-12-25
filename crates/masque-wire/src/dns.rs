@@ -111,6 +111,23 @@ const fn combine_negative_ttl(cname_min_ttl: Option<u32>, soa_ttl: Option<u32>) 
     }
 }
 
+/// Return `true` iff normalized lowercase `zone` equals `target` or is a
+/// DNS parent zone of `target` on a label boundary (root `.` is `b""`).
+#[inline]
+fn is_dns_zone_ancestor_of(zone: &[u8], target: &[u8]) -> bool {
+    if zone.is_empty() {
+        return true;
+    }
+    if zone.len() > target.len() {
+        return false;
+    }
+    if zone.len() == target.len() {
+        return zone == target;
+    }
+    let boundary = target.len() - zone.len() - 1;
+    target[boundary] == b'.' && &target[boundary + 1..] == zone
+}
+
 /// Decoded DNS answer payload for one query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsResponse {
@@ -407,7 +424,7 @@ fn decode_response_with_limits(
 
     if rcode != ResponseCode::NoError {
         let min_ttl = if rcode == ResponseCode::NxDomain {
-            extract_soa_negative_ttl(packet, offset, usize::from(ancount), nscount)
+            extract_nxdomain_negative_ttl(packet, offset, ancount, nscount, &expected_name)
         } else {
             None
         };
@@ -465,7 +482,7 @@ fn decode_response_with_limits(
     let (addresses, mut min_ttl) =
         collect_canonical_answers_bounded(&canonical, &records, max_extracted_answers, min_ttl)?;
     if addresses.is_empty() {
-        let soa_ttl = extract_soa_negative_ttl(packet, offset, 0, nscount);
+        let soa_ttl = extract_soa_negative_ttl(packet, offset, nscount, canonical.as_bytes());
         min_ttl = combine_negative_ttl(min_ttl, soa_ttl);
     }
 
@@ -478,20 +495,69 @@ fn decode_response_with_limits(
     })
 }
 
-/// Extract RFC 2308 §5 negative-cache TTL (`min(SOA RR TTL, SOA MINIMUM)`) from
-/// the Authority section without turning an otherwise valid response into an error.
+/// Extract RFC 2308 §3/§5 negative-cache TTL for an `NXDOMAIN` response.
+///
+/// Follows the Answer-section `IN CNAME` chain from `expected_name` to the
+/// final negated target name, then validates that the Authority-section `SOA`
+/// owner is that target name or a DNS ancestor zone on a label boundary.
+fn extract_nxdomain_negative_ttl(
+    packet: &[u8],
+    answer_start: usize,
+    ancount: u16,
+    nscount: u16,
+    expected_name: &str,
+) -> Option<u32> {
+    let answer_count = usize::from(ancount);
+    if answer_count > MAX_ANSWER_RRS || usize::from(nscount) > MAX_AUTHORITY_RRS || nscount == 0 {
+        return None;
+    }
+
+    let mut offset = answer_start;
+    let mut cnames: Vec<(String, String, u32)> = Vec::new();
+    for _ in 0..answer_count {
+        let (owner, after_name) = decode_name(packet, offset).ok()?;
+        let header_end = after_name.checked_add(10)?;
+        let header = packet.get(after_name..header_end)?;
+        let rtype = u16::from_be_bytes([header[0], header[1]]);
+        let rclass = u16::from_be_bytes([header[2], header[3]]);
+        let rr_ttl = parse_rr_ttl([header[4], header[5], header[6], header[7]]);
+        let rdlen = usize::from(u16::from_be_bytes([header[8], header[9]]));
+        let rdata_start = header_end;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        if rdata_end > packet.len() {
+            return None;
+        }
+        if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_CNAME {
+            let (target, next) = decode_name(packet, rdata_start).ok()?;
+            if next != rdata_end {
+                return None;
+            }
+            cnames.push((owner, target, rr_ttl));
+        }
+        offset = rdata_end;
+    }
+
+    let (canonical, cname_min_ttl) =
+        resolve_cname_chain_bounded(expected_name.to_owned(), &cnames, MAX_CNAME_DEPTH).ok()?;
+    let soa_ttl = extract_soa_negative_ttl(packet, offset, nscount, canonical.as_bytes());
+    combine_negative_ttl(cname_min_ttl, soa_ttl)
+}
+
+/// Extract RFC 2308 §3/§5 negative-cache TTL (`min(SOA RR TTL, SOA MINIMUM)`)
+/// from the Authority section for `target_name` without turning an otherwise
+/// valid response into an error.
 fn extract_soa_negative_ttl(
     packet: &[u8],
     start: usize,
-    skip_answers: usize,
     nscount: u16,
+    target_name: &[u8],
 ) -> Option<u32> {
     let mut scratch = [0u8; MAX_DNS_NAME_LEN];
     extract_soa_negative_ttl_with_scratch(
         packet,
         start,
-        skip_answers,
         nscount,
+        target_name,
         MAX_COMPRESSION_JUMPS,
         &mut scratch,
     )
@@ -500,43 +566,20 @@ fn extract_soa_negative_ttl(
 fn extract_soa_negative_ttl_with_scratch(
     packet: &[u8],
     start: usize,
-    skip_answers: usize,
     nscount: u16,
+    target_name: &[u8],
     max_jumps: usize,
     scratch: &mut [u8],
 ) -> Option<u32> {
     let authority_count = usize::from(nscount);
-    if skip_answers > MAX_ANSWER_RRS || authority_count > MAX_AUTHORITY_RRS {
+    if authority_count == 0 || authority_count > MAX_AUTHORITY_RRS {
         return None;
     }
 
     let mut offset = start;
-    let mut cname_min_ttl: Option<u32> = None;
-    for _ in 0..skip_answers {
-        let (_, after_name) = decode_name_into(packet, offset, max_jumps, scratch).ok()?;
-        let header_end = after_name.checked_add(10)?;
-        let header = packet.get(after_name..header_end)?;
-        let rtype = u16::from_be_bytes([header[0], header[1]]);
-        let rclass = u16::from_be_bytes([header[2], header[3]]);
-        let rr_ttl = parse_rr_ttl([header[4], header[5], header[6], header[7]]);
-        let rdlen = usize::from(u16::from_be_bytes([header[8], header[9]]));
-        let rdata_end = header_end.checked_add(rdlen)?;
-        if rdata_end > packet.len() {
-            return None;
-        }
-        if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_CNAME {
-            cname_min_ttl = Some(cname_min_ttl.map_or(rr_ttl, |existing| existing.min(rr_ttl)));
-        }
-        offset = rdata_end;
-    }
-
-    if authority_count == 0 {
-        return None;
-    }
-
     let mut soa_negative_ttl: Option<u32> = None;
     for _ in 0..authority_count {
-        let (_, after_name) = decode_name_into(packet, offset, max_jumps, scratch).ok()?;
+        let (owner_len, after_name) = decode_name_into(packet, offset, max_jumps, scratch).ok()?;
         let header_end = after_name.checked_add(10)?;
         let header = packet.get(after_name..header_end)?;
         let rtype = u16::from_be_bytes([header[0], header[1]]);
@@ -551,6 +594,8 @@ fn extract_soa_negative_ttl_with_scratch(
         }
 
         if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_SOA {
+            // Check zone ancestry before `mname`/`rname` decoding overwrites `scratch`.
+            let owner_matches = is_dns_zone_ancestor_of(&scratch[..owner_len], target_name);
             let (_, after_mname) =
                 decode_name_into(packet, rdata_start, max_jumps, scratch).ok()?;
             if after_mname > rdata_end {
@@ -562,16 +607,19 @@ fn extract_soa_negative_ttl_with_scratch(
                 return None;
             }
             let min_bytes = packet.get(after_rname + 16..rdata_end)?;
-            let minimum = parse_rr_ttl([min_bytes[0], min_bytes[1], min_bytes[2], min_bytes[3]]);
-            let effective = rr_ttl.min(minimum);
-            soa_negative_ttl =
-                Some(soa_negative_ttl.map_or(effective, |existing| existing.min(effective)));
+            if owner_matches {
+                let minimum =
+                    parse_rr_ttl([min_bytes[0], min_bytes[1], min_bytes[2], min_bytes[3]]);
+                let effective = rr_ttl.min(minimum);
+                soa_negative_ttl =
+                    Some(soa_negative_ttl.map_or(effective, |existing| existing.min(effective)));
+            }
         }
 
         offset = rdata_end;
     }
 
-    combine_negative_ttl(cname_min_ttl, soa_negative_ttl)
+    soa_negative_ttl
 }
 
 fn collect_canonical_answers_bounded<T: PartialEq, A: Copy>(
@@ -1467,6 +1515,214 @@ mod tests {
             Some(0)
         );
     }
+
+    #[test]
+    fn validates_rfc2308_soa_zone_ancestry_for_nxdomain_nodata_and_cnames() {
+        assert!(is_dns_zone_ancestor_of(b"", b"sample.example.test"));
+        assert!(is_dns_zone_ancestor_of(
+            b"sample.example.test",
+            b"sample.example.test"
+        ));
+        assert!(is_dns_zone_ancestor_of(
+            b"example.test",
+            b"sample.example.test"
+        ));
+        assert!(is_dns_zone_ancestor_of(b"test", b"sample.example.test"));
+        assert!(!is_dns_zone_ancestor_of(
+            b"other.test",
+            b"sample.example.test"
+        ));
+        assert!(!is_dns_zone_ancestor_of(
+            b"ample.test",
+            b"sample.example.test"
+        ));
+        assert!(!is_dns_zone_ancestor_of(
+            b"example.test",
+            b"badexample.test"
+        ));
+        assert!(!is_dns_zone_ancestor_of(
+            b"sub.sample.example.test",
+            b"sample.example.test"
+        ));
+
+        let soa_rdata = build_soa_rdata("ns1.test", "admin.test", 60);
+
+        // Same zone, parent zone, TLD zone, root zone, and mixed-case owner all match.
+        for (flags, zone) in [
+            (0x8183, "sample.example.test"),
+            (0x8183, "example.test"),
+            (0x8183, "EXAMPLE.TEST"),
+            (0x8183, "test"),
+            (0x8183, ""),
+            (0x8180, "sample.example.test"),
+            (0x8180, "EXAMPLE.TEST"),
+            (0x8180, ""),
+        ] {
+            let pkt = build_response_with_authority(
+                0x4001,
+                flags,
+                ("sample.example.test", RecordType::A),
+                &[],
+                &[(zone, DNS_TYPE_SOA, DNS_CLASS_IN, 120, &soa_rdata)],
+            );
+            assert_eq!(
+                decode_response(&pkt, 0x4001, "sample.example.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                Some(60),
+                "flags={flags:#x} zone={zone:?}"
+            );
+        }
+
+        // Unrelated zone, child zone, and pseudo-suffixes yield None on both NXDOMAIN and NODATA.
+        for (flags, qname, zone) in [
+            (0x8183, "sample.example.test", "other.test"),
+            (0x8180, "sample.example.test", "other.test"),
+            (0x8183, "sample.example.test", "ample.test"),
+            (0x8180, "sample.example.test", "ample.test"),
+            (0x8183, "badexample.test", "example.test"),
+            (0x8183, "sample.example.test", "sub.sample.example.test"),
+        ] {
+            let pkt = build_response_with_authority(
+                0x4002,
+                flags,
+                (qname, RecordType::A),
+                &[],
+                &[(zone, DNS_TYPE_SOA, DNS_CLASS_IN, 120, &soa_rdata)],
+            );
+            assert_eq!(
+                decode_response(&pkt, 0x4002, qname, RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                None,
+                "flags={flags:#x} qname={qname} zone={zone}"
+            );
+        }
+
+        // Compressed SOA owner pointer pointing into the echoed question matches correctly.
+        let mut comp_pkt = build_response_with_authority(
+            0x4003,
+            0x8183,
+            ("sample.example.test", RecordType::A),
+            &[],
+            &[],
+        );
+        comp_pkt[8..10].copy_from_slice(&1_u16.to_be_bytes());
+        // Question label "sample" is at offset 12, "example" starts at offset 19.
+        comp_pkt.extend_from_slice(&(0xC000_u16 | 19).to_be_bytes());
+        comp_pkt.extend_from_slice(&DNS_TYPE_SOA.to_be_bytes());
+        comp_pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        comp_pkt.extend_from_slice(&120_u32.to_be_bytes());
+        comp_pkt.extend_from_slice(&(soa_rdata.len() as u16).to_be_bytes());
+        comp_pkt.extend_from_slice(&soa_rdata);
+        assert_eq!(
+            decode_response(&comp_pkt, 0x4003, "sample.example.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            Some(60)
+        );
+
+        // Cross-zone CNAME: SOA must match the final target zone, not the original query zone.
+        let mut dst_target = Vec::new();
+        encode_plain_name("dst.other.test", &mut dst_target);
+        let mut mid_target = Vec::new();
+        encode_plain_name("mid.example.test", &mut mid_target);
+        for flags in [0x8183_u16, 0x8180_u16] {
+            // Out-of-order 2-hop CNAME chain: alias.example.test -> mid.example.test -> dst.other.test.
+            let bad_zone = build_response_with_authority(
+                0x4004,
+                flags,
+                ("alias.example.test", RecordType::A),
+                &[
+                    (
+                        "mid.example.test",
+                        DNS_TYPE_CNAME,
+                        DNS_CLASS_IN,
+                        45,
+                        &dst_target,
+                    ),
+                    (
+                        "alias.example.test",
+                        DNS_TYPE_CNAME,
+                        DNS_CLASS_IN,
+                        90,
+                        &mid_target,
+                    ),
+                ],
+                &[("example.test", DNS_TYPE_SOA, DNS_CLASS_IN, 120, &soa_rdata)],
+            );
+            assert_eq!(
+                decode_response(&bad_zone, 0x4004, "alias.example.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                None,
+                "old-zone SOA must be rejected flags={flags:#x}"
+            );
+
+            for valid_zone in ["other.test", ""] {
+                let good_zone = build_response_with_authority(
+                    0x4005,
+                    flags,
+                    ("alias.example.test", RecordType::A),
+                    &[
+                        (
+                            "mid.example.test",
+                            DNS_TYPE_CNAME,
+                            DNS_CLASS_IN,
+                            45,
+                            &dst_target,
+                        ),
+                        (
+                            "alias.example.test",
+                            DNS_TYPE_CNAME,
+                            DNS_CLASS_IN,
+                            90,
+                            &mid_target,
+                        ),
+                    ],
+                    &[(valid_zone, DNS_TYPE_SOA, DNS_CLASS_IN, 120, &soa_rdata)],
+                );
+                assert_eq!(
+                    decode_response(&good_zone, 0x4005, "alias.example.test", RecordType::A)
+                        .unwrap()
+                        .min_ttl,
+                    Some(45),
+                    "target-zone SOA must cache flags={flags:#x} zone={valid_zone:?}"
+                );
+            }
+        }
+
+        // CNAME cycle on NXDOMAIN still returns an uncached NXDOMAIN rather than failing closed on caching.
+        let mut a_target = Vec::new();
+        encode_plain_name("a.example.test", &mut a_target);
+        let mut b_target = Vec::new();
+        encode_plain_name("b.example.test", &mut b_target);
+        let nx_cycle = build_response_with_authority(
+            0x4006,
+            0x8183,
+            ("a.example.test", RecordType::A),
+            &[
+                (
+                    "a.example.test",
+                    DNS_TYPE_CNAME,
+                    DNS_CLASS_IN,
+                    60,
+                    &b_target,
+                ),
+                (
+                    "b.example.test",
+                    DNS_TYPE_CNAME,
+                    DNS_CLASS_IN,
+                    60,
+                    &a_target,
+                ),
+            ],
+            &[("example.test", DNS_TYPE_SOA, DNS_CLASS_IN, 120, &soa_rdata)],
+        );
+        let decoded = decode_response(&nx_cycle, 0x4006, "a.example.test", RecordType::A).unwrap();
+        assert_eq!(decoded.rcode, ResponseCode::NxDomain);
+        assert_eq!(decoded.min_ttl, None);
+    }
 }
 
 #[cfg(kani)]
@@ -1686,7 +1942,7 @@ fn production_dns_cname_chain_bounds() {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(3)]
+#[kani::unwind(6)]
 fn production_dns_soa_negative_ttl() {
     let rr_ttl: u32 = kani::any();
     let minimum: u32 = kani::any();
@@ -1696,10 +1952,29 @@ fn production_dns_soa_negative_ttl() {
     let trunc_len: usize = kani::any();
     kani::assume(trunc_len <= 33);
 
-    // Minimal valid SOA authority record at offset DNS_HEADER_LEN:
+    // Bounded symbolic proof of label-boundary DNS zone ancestry (0..=4 bytes).
+    let zbuf: [u8; 4] = kani::any();
+    let tbuf: [u8; 4] = kani::any();
+    let zlen: usize = kani::any();
+    let tlen: usize = kani::any();
+    kani::assume(zlen <= 4 && tlen <= 4);
+    let zone = &zbuf[..zlen];
+    let target = &tbuf[..tlen];
+    let is_anc = is_dns_zone_ancestor_of(zone, target);
+    if zlen == 0 {
+        assert!(is_anc);
+    } else if zlen > tlen {
+        assert!(!is_anc);
+    } else if zlen == tlen {
+        assert!(is_anc == (zone == target));
+    } else {
+        let b = tlen - zlen - 1;
+        assert!(is_anc == (target[b] == b'.' && &target[b + 1..] == zone));
+    }
+
+    // Minimal valid root SOA authority record at offset DNS_HEADER_LEN:
     // owner = "." (1B), type (2B), class (2B), ttl (4B), rdlen (2B),
     // mname = "." (1B), rname = "." (1B), serial/refresh/retry/expire (16B), minimum (4B).
-    // Assign by constant index (no `copy_from_slice`) so CBMC keeps root label zeros concrete.
     let rtype_b = rtype.to_be_bytes();
     let rclass_b = rclass.to_be_bytes();
     let rr_ttl_b = rr_ttl.to_be_bytes();
@@ -1737,12 +2012,25 @@ fn production_dns_soa_negative_ttl() {
 
     let mut scratch = [0u8; 4];
     assert!(
-        extract_soa_negative_ttl_with_scratch(&packet[..p + trunc_len], p, 0, 0, 2, &mut scratch)
-            .is_none()
+        extract_soa_negative_ttl_with_scratch(
+            &packet[..p + trunc_len],
+            p,
+            0,
+            b"x.a",
+            2,
+            &mut scratch
+        )
+        .is_none()
     );
 
-    let result =
-        extract_soa_negative_ttl_with_scratch(&packet[..p + trunc_len], p, 0, 1, 2, &mut scratch);
+    let result = extract_soa_negative_ttl_with_scratch(
+        &packet[..p + trunc_len],
+        p,
+        1,
+        b"x.a",
+        2,
+        &mut scratch,
+    );
     let valid_soa =
         trunc_len == 33 && rdlen == 22 && rclass == DNS_CLASS_IN && rtype == DNS_TYPE_SOA;
     if valid_soa {
@@ -1751,59 +2039,62 @@ fn production_dns_soa_negative_ttl() {
         assert!(result.is_none());
     }
 
-    // Minimal 12-byte IN CNAME answer followed by 33-byte valid SOA authority:
-    // Per RFC 2308 §2.2/§5, CNAME TTL can only tighten an existing valid SOA TTL;
-    // when nscount == 0 or the SOA is truncated/absent, negative caching is forbidden.
-    let cname_ttl: u32 = kani::any();
-    let norm_cname = normalize_dns_ttl(cname_ttl);
-    let cname_ttl_b = cname_ttl.to_be_bytes();
-    let soa_trunc: usize = kani::any();
-    kani::assume(soa_trunc <= 33);
-    let mut cname_pkt = [0u8; DNS_HEADER_LEN + 12 + 33];
-    // Answer RR at p: owner = ".", type = CNAME (5), class = IN (1), ttl = cname_ttl, rdlen = 1, target = "."
-    cname_pkt[p + 2] = 5;
-    cname_pkt[p + 4] = 1;
-    cname_pkt[p + 5] = cname_ttl_b[0];
-    cname_pkt[p + 6] = cname_ttl_b[1];
-    cname_pkt[p + 7] = cname_ttl_b[2];
-    cname_pkt[p + 8] = cname_ttl_b[3];
-    cname_pkt[p + 10] = 1;
-    // Authority SOA RR at s = p + 12: owner = ".", type = SOA (6), class = IN (1), ttl = rr_ttl, rdlen = 22, minimum = minimum
-    let s = p + 12;
-    cname_pkt[s + 2] = 6;
-    cname_pkt[s + 4] = 1;
-    cname_pkt[s + 5] = rr_ttl_b[0];
-    cname_pkt[s + 6] = rr_ttl_b[1];
-    cname_pkt[s + 7] = rr_ttl_b[2];
-    cname_pkt[s + 8] = rr_ttl_b[3];
-    cname_pkt[s + 10] = 22;
-    cname_pkt[s + 29] = min_b[0];
-    cname_pkt[s + 30] = min_b[1];
-    cname_pkt[s + 31] = min_b[2];
-    cname_pkt[s + 32] = min_b[3];
+    // Non-root 1-label SOA (owner = "a." or "b.", 35B):
+    // must accept matching ancestor "a" for "x.a", reject unrelated "b", and reject
+    // pseudo-suffix match against "xa".
+    let owner_ch: u8 = if kani::any() { b'a' } else { b'b' };
+    let trunc2: usize = kani::any();
+    kani::assume(trunc2 <= 35);
+    let mut zone_pkt = [0u8; DNS_HEADER_LEN + 35];
+    zone_pkt[p] = 1;
+    zone_pkt[p + 1] = owner_ch;
+    // zone_pkt[p + 2] = 0 (root terminator)
+    zone_pkt[p + 4] = 6; // SOA
+    zone_pkt[p + 6] = 1; // IN
+    zone_pkt[p + 7] = rr_ttl_b[0];
+    zone_pkt[p + 8] = rr_ttl_b[1];
+    zone_pkt[p + 9] = rr_ttl_b[2];
+    zone_pkt[p + 10] = rr_ttl_b[3];
+    zone_pkt[p + 12] = 22;
+    zone_pkt[p + 31] = min_b[0];
+    zone_pkt[p + 32] = min_b[1];
+    zone_pkt[p + 33] = min_b[2];
+    zone_pkt[p + 34] = min_b[3];
 
-    assert!(
-        extract_soa_negative_ttl_with_scratch(&cname_pkt[..s], p, 1, 0, 2, &mut scratch).is_none()
-    );
-    let cname_and_soa = extract_soa_negative_ttl_with_scratch(
-        &cname_pkt[..s + soa_trunc],
+    let zone_res = extract_soa_negative_ttl_with_scratch(
+        &zone_pkt[..p + trunc2],
         p,
         1,
-        1,
+        b"x.a",
         2,
         &mut scratch,
     );
-    if soa_trunc == 33 {
-        assert!(cname_and_soa == Some(norm_cname.min(norm_rr.min(norm_min))));
+    if trunc2 == 35 && owner_ch == b'a' {
+        assert!(zone_res == Some(norm_rr.min(norm_min)));
     } else {
-        assert!(cname_and_soa.is_none());
+        assert!(zone_res.is_none());
     }
+    assert!(
+        extract_soa_negative_ttl_with_scratch(
+            &zone_pkt[..p + trunc2],
+            p,
+            1,
+            b"xa",
+            2,
+            &mut scratch
+        )
+        .is_none()
+    );
 
+    let cname_ttl: u32 = kani::any();
+    let norm_cname = normalize_dns_ttl(cname_ttl);
     let opt_cname = kani::any::<bool>().then_some(cname_ttl);
     let opt_soa = kani::any::<bool>().then_some(rr_ttl);
     let combined = combine_negative_ttl(opt_cname, opt_soa);
     match opt_soa {
-        None => assert!(combined.is_none()),
+        None => {
+            assert!(combined.is_none());
+        }
         Some(_) => {
             let expected = match opt_cname {
                 Some(_) => norm_cname.min(norm_rr),

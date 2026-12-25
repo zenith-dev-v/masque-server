@@ -209,11 +209,12 @@
 (check-sat)
 (pop)
 
-; Bounded dual-stack DNS in-flight map and RFC 2308 §2.2/§5 SOA-gated negative TTL folding.
+; Bounded dual-stack DNS in-flight map and RFC 2308 §2.2/§3/§5 SOA zone-gated negative TTL folding.
 (declare-const dnsMaxConcurrent Int)
 (declare-const dnsActiveLookups Int)
 (declare-const dnsInFlight Int)
 (declare-const dnsHasSoa Bool)
+(declare-const dnsSoaZoneMatches Bool)
 (declare-const dnsHasCname Bool)
 (declare-const dnsCnameTtl Int)
 (declare-const dnsSoaRrTtl Int)
@@ -227,7 +228,7 @@
 (define-fun dns-rfc2308-raw () Int
   (ite dnsHasCname (dns-min2 (dns-norm-ttl dnsCnameTtl) dns-rfc2308-soa) dns-rfc2308-soa))
 (define-fun dns-rfc2308-eff () Int
-  (ite (or (not dnsHasSoa) (= dnsNegCap 0) (= dns-rfc2308-raw 0))
+  (ite (or (not dnsHasSoa) (not dnsSoaZoneMatches) (= dnsNegCap 0) (= dns-rfc2308-raw 0))
        0
        (dns-min2 dns-rfc2308-raw dnsNegCap)))
 (push)
@@ -244,13 +245,14 @@
             (< dns-rfc2308-eff 0)
             (> dns-rfc2308-eff dnsNegCap)
             (and (not dnsHasSoa) (distinct dns-rfc2308-eff 0))
-            (and dnsHasSoa (or (> dnsSoaRrTtl 2147483647) (> dnsSoaMin 2147483647))
+            (and (not dnsSoaZoneMatches) (distinct dns-rfc2308-eff 0))
+            (and dnsHasSoa dnsSoaZoneMatches (or (> dnsSoaRrTtl 2147483647) (> dnsSoaMin 2147483647))
                  (distinct dns-rfc2308-eff 0))
-            (and dnsHasSoa dnsHasCname (> dnsCnameTtl 2147483647)
+            (and dnsHasSoa dnsSoaZoneMatches dnsHasCname (> dnsCnameTtl 2147483647)
                  (distinct dns-rfc2308-eff 0))
-            (and dnsHasSoa (> dns-rfc2308-eff (dns-norm-ttl dnsSoaRrTtl)))
-            (and dnsHasSoa (> dns-rfc2308-eff (dns-norm-ttl dnsSoaMin)))
-            (and dnsHasSoa dnsHasCname (> dns-rfc2308-eff (dns-norm-ttl dnsCnameTtl)))
+            (and dnsHasSoa dnsSoaZoneMatches (> dns-rfc2308-eff (dns-norm-ttl dnsSoaRrTtl)))
+            (and dnsHasSoa dnsSoaZoneMatches (> dns-rfc2308-eff (dns-norm-ttl dnsSoaMin)))
+            (and dnsHasSoa dnsSoaZoneMatches dnsHasCname (> dns-rfc2308-eff (dns-norm-ttl dnsCnameTtl)))
             (and (= dns-rfc2308-raw 0) (distinct dns-rfc2308-eff 0))))
 (check-sat)
 (pop)
