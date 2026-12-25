@@ -24,9 +24,11 @@ coverage gap; do not claim equivalent coverage from another platform.
 | Protocol framing | `crates/masque-wire/src/` and H2/H3 request paths; run relevant integration tests and bounded parser fuzzing below | Native Rust build; fuzzing needs nightly and `cargo-fuzz` |
 
 CI runs quality checks, MSRV validation, and Linux tests on GitHub-hosted
-Ubuntu runners. Hosted macOS CI runs the workspace suite on Intel for pull
-requests, default-branch pushes and manual runs. CI limits compilation to two jobs per
-runner. The installer test uses a disposable Ubuntu runner, while scheduled
+Ubuntu runners. Hosted macOS CI runs the x86_64 workspace suite on Intel for pull
+requests, default-branch pushes and manual runs. Reruns use Apple Silicon with
+Rosetta and the same x86_64 target to avoid waiting on the Intel pool.
+CI limits compilation to two jobs per runner. The installer test uses
+a disposable Ubuntu runner, while scheduled
 TUN tests use isolated containers. Release jobs build Linux archives and both
 macOS probe architectures. See the workflow files for the exact commands.
 
@@ -86,7 +88,8 @@ including tags without a SemVer prerelease suffix. Automatic installers stay
 on the previous stable release while the exact, checksummed candidate is
 verified through the operations CLI on one host. Verify the external probe,
 configuration preservation, bounded resources, and rollback before promotion.
-The hosted Intel runner also cross-builds the arm64 macOS probe. Verify the
+Hosted macOS runners build and smoke-test both probe architectures natively.
+The Intel job uses Apple Silicon with Rosetta on retry. Verify the
 published arm64 archive checksum and run its extracted probe with `--version`
 on a native Apple Silicon Mac before promotion.
 For a stable tag such as `v0.14.0`, promote those same artifacts only after

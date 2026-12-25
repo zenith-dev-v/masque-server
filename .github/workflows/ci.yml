@@ -111,8 +111,9 @@ jobs:
           - name: Linux
             runner: ubuntu-24.04
           - name: macOS
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+            runner: macos-26-intel
+    # Retry on a separate runner pool if GitHub cannot allocate an Intel host.
+    runs-on: ${{ matrix.name == 'macOS' && github.run_attempt != '1' && 'macos-15' || matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -147,6 +148,13 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-1.97.1-native-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-1.97.1-native-
+
+      - name: Keep x86_64 test coverage on Apple Silicon retries
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          arch -x86_64 /usr/bin/true
+          rustup target add x86_64-apple-darwin --toolchain 1.97.1
+          echo "CARGO_BUILD_TARGET=x86_64-apple-darwin" >> "$GITHUB_ENV"
 
       - name: Run workspace tests
         run: scripts/check.sh test
