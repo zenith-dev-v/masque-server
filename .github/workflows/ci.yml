@@ -113,7 +113,7 @@ jobs:
           - name: macOS
             runner: macos-26-intel
     # Retry on a separate runner pool if GitHub cannot allocate an Intel host.
-    runs-on: ${{ matrix.name == 'macOS' && github.run_attempt != '1' && 'macos-15' || matrix.runner }}
+    runs-on: ${{ matrix.name == 'macOS' && github.run_attempt != '1' && 'macos-26' || matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"
     steps:

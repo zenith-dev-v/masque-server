@@ -88,8 +88,8 @@ including tags without a SemVer prerelease suffix. Automatic installers stay
 on the previous stable release while the exact, checksummed candidate is
 verified through the operations CLI on one host. Verify the external probe,
 configuration preservation, bounded resources, and rollback before promotion.
-Hosted macOS runners build and smoke-test both probe architectures natively.
-The Intel job uses Apple Silicon with Rosetta on retry. Verify the
+Hosted Intel runners also cross-build the arm64 macOS probe. Reruns use
+Apple Silicon with Rosetta for the x86_64 probe. Verify the
 published arm64 archive checksum and run its extracted probe with `--version`
 on a native Apple Silicon Mac before promotion.
 For a stable tag such as `v0.14.0`, promote those same artifacts only after

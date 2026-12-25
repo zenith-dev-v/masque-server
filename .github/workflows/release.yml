@@ -250,8 +250,8 @@ jobs:
   build-probe-macos:
     name: Build macOS probe ${{ matrix.arch }}
     needs: verify
-    # Build natively first. On retry the x86_64 probe runs under Rosetta.
-    runs-on: ${{ matrix.arch == 'x86_64' && github.run_attempt == '1' && 'macos-26-intel' || 'macos-15' }}
+    # Cross-build on Intel first. Retry on a separate Apple Silicon pool.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-26' }}
     strategy:
       fail-fast: false
       matrix:
@@ -298,7 +298,9 @@ jobs:
           else
             lipo "target/$TARGET/release/masque-probe" -verify_arch x86_64
           fi
-          "target/$TARGET/release/masque-probe" --help >/dev/null
+          if [[ "$ARCH" == x86_64 || "$(uname -m)" == arm64 ]]; then
+            "target/$TARGET/release/masque-probe" --help >/dev/null
+          fi
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
