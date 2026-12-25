@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "masque-probe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "masque-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "masque-wire"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "ipnet",

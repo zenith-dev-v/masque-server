@@ -7,6 +7,34 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-25
+
+### Changed
+
+- The async DNS resolver now shares a bounded cache across HTTP/2 and
+  HTTP/3 and combines simultaneous lookups for the same name and record
+  type. Each request still checks its own destination policy.
+- By default the cache holds up to 4,096 entries. Positive answers expire
+  after at most 300 seconds and negative answers after at most 30 seconds.
+  The resolver honors shorter DNS lifetimes, subtracts HTTP `Age` for DoH
+  and requires a matching SOA for negative caching.
+- Update the BoringSSL bindings, Tokio, tracing and tun-rs. Refresh yanked
+  versions in the server, fuzz and verification lockfiles.
+
+### Verification
+
+- Extend checks for DNS cache expiry, cancellation, account revocation,
+  capsule parsing, cross-shard TUN delivery and CONNECT-UDP Bind limits.
+
+### Upgrade
+
+- Existing 0.2.0 configurations enable the cache automatically in async
+  mode. Set `cache_max_entries = 0` under `[dns]` and restart to disable
+  caching and request coalescing. System resolver mode is unchanged.
+- Keep the old configuration for rollback. Version 0.2.0 rejects the new
+  DNS cache keys. Rust callers using explicit `DnsSection` or `DnsResponse`
+  struct literals need to include the new fields.
+
 ## 0.2.0 - 2026-12-15
 
 ### Added
