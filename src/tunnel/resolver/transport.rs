@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 
+use super::cache_core::{HttpAge, apply_http_age_to_ttl, merge_http_age_header};
 use crate::config::{DnsProtocol, DnsUpstream};
 use crate::dns::{
     DnsResponse, DnsWireError, MAX_DNS_TCP_MESSAGE, MAX_DNS_UDP_PACKET, RecordType,
@@ -224,6 +225,17 @@ fn decode_dns_response(
         }
         other => ExchangeError::Io(io::Error::new(ErrorKind::InvalidData, other)),
     })
+}
+
+fn decode_doh_response(
+    packet: &[u8],
+    host: &str,
+    qtype: RecordType,
+    http_age: HttpAge,
+) -> Result<DnsResponse, ExchangeError> {
+    let mut response = decode_dns_response(packet, 0, host, qtype)?;
+    response.min_ttl = apply_http_age_to_ttl(response.min_ttl, http_age);
+    Ok(response)
 }
 
 fn bind_addr_for(peer: SocketAddr) -> SocketAddr {
@@ -461,6 +473,12 @@ async fn send_h2_doh_query(
         .into());
     }
 
+    let mut http_age: Option<HttpAge> = None;
+    for value in response.headers().get_all(http::header::AGE) {
+        http_age = merge_http_age_header(http_age, value.to_str().ok());
+    }
+    let http_age = http_age.unwrap_or(HttpAge::Seconds(0));
+
     let mut body = response.into_body();
     let mut payload = Vec::new();
     while let Some(chunk) = body.data().await {
@@ -473,7 +491,7 @@ async fn send_h2_doh_query(
         payload.extend_from_slice(&chunk);
         let _ = body.flow_control().release_capacity(chunk.len());
     }
-    decode_dns_response(&payload, 0, host, qtype)
+    decode_doh_response(&payload, host, qtype, http_age)
 }
 
 async fn send_h1_doh_query<S>(
@@ -550,6 +568,7 @@ where
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut http_age: Option<HttpAge> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
@@ -558,9 +577,12 @@ where
                 && value.to_ascii_lowercase().contains("chunked")
             {
                 chunked = true;
+            } else if name.eq_ignore_ascii_case("age") {
+                http_age = merge_http_age_header(http_age, Some(value));
             }
         }
     }
+    let http_age = http_age.unwrap_or(HttpAge::Seconds(0));
 
     let raw_body = &raw[header_end + 4..];
     let body = if chunked {
@@ -585,7 +607,7 @@ where
         raw_body.to_vec()
     };
 
-    decode_dns_response(&body, 0, host, qtype)
+    decode_doh_response(&body, host, qtype, http_age)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

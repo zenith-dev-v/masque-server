@@ -76,6 +76,41 @@ impl ResponseCode {
     }
 }
 
+/// Normalize a DNS wire TTL according to RFC 2181 §8.
+///
+/// If the most significant bit is set, the entire value is treated as `0`
+/// rather than masking off the top bit.
+#[inline]
+#[must_use]
+pub const fn normalize_dns_ttl(raw: u32) -> u32 {
+    if (raw & 0x8000_0000) != 0 { 0 } else { raw }
+}
+
+#[inline]
+const fn parse_rr_ttl(bytes: [u8; 4]) -> u32 {
+    normalize_dns_ttl(u32::from_be_bytes(bytes))
+}
+
+/// Combine Answer-section CNAME TTLs with a valid Authority-section SOA
+/// negative TTL per RFC 2308 §2.2/§5.
+///
+/// CNAME TTLs can only tighten an existing valid SOA negative TTL; without a
+/// valid SOA, negative caching is forbidden and this returns `None`.
+#[inline]
+const fn combine_negative_ttl(cname_min_ttl: Option<u32>, soa_ttl: Option<u32>) -> Option<u32> {
+    let Some(soa) = soa_ttl else {
+        return None;
+    };
+    let soa = normalize_dns_ttl(soa);
+    match cname_min_ttl {
+        Some(cname) => {
+            let cname = normalize_dns_ttl(cname);
+            if cname < soa { Some(cname) } else { Some(soa) }
+        }
+        None => Some(soa),
+    }
+}
+
 /// Decoded DNS answer payload for one query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsResponse {
@@ -83,6 +118,11 @@ pub struct DnsResponse {
     pub rcode: ResponseCode,
     pub truncated: bool,
     pub addresses: Vec<IpAddr>,
+    /// Minimum RFC 2181 §8-normalized cache TTL in seconds.
+    ///
+    /// For negative responses (`NxDomain` or empty `NoError`), this is `Some`
+    /// only when a valid RFC 2308 Authority-section `IN SOA` record is present
+    /// (tightened by any Answer-section `IN CNAME` TTLs); otherwise `None`.
     pub min_ttl: Option<u32>,
 }
 
@@ -393,7 +433,7 @@ fn decode_response_with_limits(
             .ok_or(DnsWireError::Truncated)?;
         let rtype = u16::from_be_bytes([header[0], header[1]]);
         let rclass = u16::from_be_bytes([header[2], header[3]]);
-        let ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let ttl = parse_rr_ttl([header[4], header[5], header[6], header[7]]);
         let rdlen = usize::from(u16::from_be_bytes([header[8], header[9]]));
 
         let rdata_start = after_name + 10;
@@ -426,10 +466,7 @@ fn decode_response_with_limits(
         collect_canonical_answers_bounded(&canonical, &records, max_extracted_answers, min_ttl)?;
     if addresses.is_empty() {
         let soa_ttl = extract_soa_negative_ttl(packet, offset, 0, nscount);
-        min_ttl = match (min_ttl, soa_ttl) {
-            (Some(existing), Some(soa)) => Some(existing.min(soa)),
-            (existing, soa) => existing.or(soa),
-        };
+        min_ttl = combine_negative_ttl(min_ttl, soa_ttl);
     }
 
     Ok(DnsResponse {
@@ -481,7 +518,7 @@ fn extract_soa_negative_ttl_with_scratch(
         let header = packet.get(after_name..header_end)?;
         let rtype = u16::from_be_bytes([header[0], header[1]]);
         let rclass = u16::from_be_bytes([header[2], header[3]]);
-        let rr_ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let rr_ttl = parse_rr_ttl([header[4], header[5], header[6], header[7]]);
         let rdlen = usize::from(u16::from_be_bytes([header[8], header[9]]));
         let rdata_end = header_end.checked_add(rdlen)?;
         if rdata_end > packet.len() {
@@ -494,64 +531,47 @@ fn extract_soa_negative_ttl_with_scratch(
     }
 
     if authority_count == 0 {
-        return cname_min_ttl;
+        return None;
     }
 
-    let mut negative_ttl: Option<u32> = None;
+    let mut soa_negative_ttl: Option<u32> = None;
     for _ in 0..authority_count {
-        let Ok((_, after_name)) = decode_name_into(packet, offset, max_jumps, scratch) else {
-            return cname_min_ttl;
-        };
-        let Some(header_end) = after_name.checked_add(10) else {
-            return cname_min_ttl;
-        };
-        let Some(header) = packet.get(after_name..header_end) else {
-            return cname_min_ttl;
-        };
+        let (_, after_name) = decode_name_into(packet, offset, max_jumps, scratch).ok()?;
+        let header_end = after_name.checked_add(10)?;
+        let header = packet.get(after_name..header_end)?;
         let rtype = u16::from_be_bytes([header[0], header[1]]);
         let rclass = u16::from_be_bytes([header[2], header[3]]);
-        let rr_ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let rr_ttl = parse_rr_ttl([header[4], header[5], header[6], header[7]]);
         let rdlen = usize::from(u16::from_be_bytes([header[8], header[9]]));
 
         let rdata_start = header_end;
-        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
-            return cname_min_ttl;
-        };
+        let rdata_end = rdata_start.checked_add(rdlen)?;
         if rdata_end > packet.len() {
-            return cname_min_ttl;
+            return None;
         }
 
         if rclass == DNS_CLASS_IN && rtype == DNS_TYPE_SOA {
-            let Ok((_, after_mname)) = decode_name_into(packet, rdata_start, max_jumps, scratch)
-            else {
-                return cname_min_ttl;
-            };
+            let (_, after_mname) =
+                decode_name_into(packet, rdata_start, max_jumps, scratch).ok()?;
             if after_mname > rdata_end {
-                return cname_min_ttl;
+                return None;
             }
-            let Ok((_, after_rname)) = decode_name_into(packet, after_mname, max_jumps, scratch)
-            else {
-                return cname_min_ttl;
-            };
+            let (_, after_rname) =
+                decode_name_into(packet, after_mname, max_jumps, scratch).ok()?;
             if after_rname.checked_add(20) != Some(rdata_end) {
-                return cname_min_ttl;
+                return None;
             }
-            let Some(min_bytes) = packet.get(after_rname + 16..rdata_end) else {
-                return cname_min_ttl;
-            };
-            let minimum =
-                u32::from_be_bytes([min_bytes[0], min_bytes[1], min_bytes[2], min_bytes[3]]);
+            let min_bytes = packet.get(after_rname + 16..rdata_end)?;
+            let minimum = parse_rr_ttl([min_bytes[0], min_bytes[1], min_bytes[2], min_bytes[3]]);
             let effective = rr_ttl.min(minimum);
-            negative_ttl = Some(negative_ttl.map_or(effective, |existing| existing.min(effective)));
+            soa_negative_ttl =
+                Some(soa_negative_ttl.map_or(effective, |existing| existing.min(effective)));
         }
 
         offset = rdata_end;
     }
 
-    match (cname_min_ttl, negative_ttl) {
-        (Some(cname), Some(soa)) => Some(cname.min(soa)),
-        (cname, soa) => cname.or(soa),
-    }
+    combine_negative_ttl(cname_min_ttl, soa_negative_ttl)
 }
 
 fn collect_canonical_answers_bounded<T: PartialEq, A: Copy>(
@@ -1193,6 +1213,7 @@ mod tests {
             Some(0)
         );
 
+        // NXDOMAIN CNAME without SOA, or with malformed SOA, must yield None (RFC 2308 §2.2/§5).
         let nx_cname_0_no_soa = build_response(
             0x200b,
             0x8183,
@@ -1201,6 +1222,246 @@ mod tests {
         );
         assert_eq!(
             decode_response(&nx_cname_0_no_soa, 0x200b, "alias.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        let nx_cname_10_no_soa = build_response(
+            0x200c,
+            0x8183,
+            Some(("alias.test", RecordType::A, DNS_CLASS_IN)),
+            &[(
+                "alias.test",
+                DNS_TYPE_CNAME,
+                DNS_CLASS_IN,
+                10,
+                &cname_target,
+            )],
+        );
+        assert_eq!(
+            decode_response(&nx_cname_10_no_soa, 0x200c, "alias.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        let nx_cname_10_bad_soa = build_response_with_authority(
+            0x200d,
+            0x8183,
+            ("alias.test", RecordType::A),
+            &[(
+                "alias.test",
+                DNS_TYPE_CNAME,
+                DNS_CLASS_IN,
+                10,
+                &cname_target,
+            )],
+            &[("test", DNS_TYPE_SOA, DNS_CLASS_IN, 60, &[0, 0, 1, 2, 3])],
+        );
+        assert_eq!(
+            decode_response(&nx_cname_10_bad_soa, 0x200d, "alias.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        // Orphan CNAME NODATA and NS referrals without SOA must yield None.
+        let nodata_orphan_cname = build_response(
+            0x200e,
+            0x8180,
+            Some(("alias.test", RecordType::A, DNS_CLASS_IN)),
+            &[(
+                "alias.test",
+                DNS_TYPE_CNAME,
+                DNS_CLASS_IN,
+                10,
+                &cname_target,
+            )],
+        );
+        assert_eq!(
+            decode_response(&nodata_orphan_cname, 0x200e, "alias.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        let mut ns_target = Vec::new();
+        encode_plain_name("ns1.test", &mut ns_target);
+        let nodata_referral = build_response_with_authority(
+            0x200f,
+            0x8180,
+            ("sub.test", RecordType::A),
+            &[],
+            &[("test", 2, DNS_CLASS_IN, 60, &ns_target)],
+        );
+        assert_eq!(
+            decode_response(&nodata_referral, 0x200f, "sub.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        let nx_referral = build_response_with_authority(
+            0x2010,
+            0x8183,
+            ("sub.test", RecordType::A),
+            &[],
+            &[("test", 2, DNS_CLASS_IN, 60, &ns_target)],
+        );
+        assert_eq!(
+            decode_response(&nx_referral, 0x2010, "sub.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            None
+        );
+
+        // Valid SOA alongside an NS record still produces the SOA negative TTL.
+        let nodata_ns_and_soa = build_response_with_authority(
+            0x2011,
+            0x8180,
+            ("v6only.test", RecordType::A),
+            &[],
+            &[
+                ("test", 2, DNS_CLASS_IN, 60, &ns_target),
+                ("test", DNS_TYPE_SOA, DNS_CLASS_IN, 50, &soa_lo_min),
+            ],
+        );
+        assert_eq!(
+            decode_response(&nodata_ns_and_soa, 0x2011, "v6only.test", RecordType::A)
+                .unwrap()
+                .min_ttl,
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn normalizes_rfc2181_high_bit_ttls_before_min_for_all_record_types() {
+        assert_eq!(normalize_dns_ttl(0), 0);
+        assert_eq!(normalize_dns_ttl(0x7fff_ffff), 0x7fff_ffff);
+        assert_eq!(normalize_dns_ttl(0x8000_0000), 0);
+        assert_eq!(normalize_dns_ttl(0x8000_0001), 0);
+        assert_eq!(normalize_dns_ttl(0xffff_ffff), 0);
+
+        let v4 = [192, 0, 2, 10];
+        let v4_b = [192, 0, 2, 11];
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
+        let mut cname_target = Vec::new();
+        encode_plain_name("target.test", &mut cname_target);
+
+        for (raw_ttl, expected) in [
+            (0_u32, 0_u32),
+            (0x7fff_ffff_u32, 0x7fff_ffff_u32),
+            (0x8000_0000_u32, 0_u32),
+            (0x8000_0001_u32, 0_u32),
+            (0xffff_ffff_u32, 0_u32),
+        ] {
+            let a_pkt = build_response(
+                0x3001,
+                0x8180,
+                Some(("a.test", RecordType::A, DNS_CLASS_IN)),
+                &[("a.test", 1, DNS_CLASS_IN, raw_ttl, &v4)],
+            );
+            assert_eq!(
+                decode_response(&a_pkt, 0x3001, "a.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                Some(expected),
+                "A ttl={raw_ttl:#x}"
+            );
+
+            let aaaa_pkt = build_response(
+                0x3002,
+                0x8180,
+                Some(("v6.test", RecordType::Aaaa, DNS_CLASS_IN)),
+                &[("v6.test", 28, DNS_CLASS_IN, raw_ttl, &v6)],
+            );
+            assert_eq!(
+                decode_response(&aaaa_pkt, 0x3002, "v6.test", RecordType::Aaaa)
+                    .unwrap()
+                    .min_ttl,
+                Some(expected),
+                "AAAA ttl={raw_ttl:#x}"
+            );
+
+            let cname_pkt = build_response(
+                0x3003,
+                0x8180,
+                Some(("alias.test", RecordType::A, DNS_CLASS_IN)),
+                &[
+                    (
+                        "alias.test",
+                        DNS_TYPE_CNAME,
+                        DNS_CLASS_IN,
+                        raw_ttl,
+                        &cname_target,
+                    ),
+                    ("target.test", 1, DNS_CLASS_IN, 60, &v4),
+                ],
+            );
+            assert_eq!(
+                decode_response(&cname_pkt, 0x3003, "alias.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                Some(expected.min(60)),
+                "CNAME ttl={raw_ttl:#x}"
+            );
+
+            let soa_rr_pkt = build_response_with_authority(
+                0x3004,
+                0x8183,
+                ("missing.test", RecordType::A),
+                &[],
+                &[(
+                    "test",
+                    DNS_TYPE_SOA,
+                    DNS_CLASS_IN,
+                    raw_ttl,
+                    &build_soa_rdata("ns.test", "adm.test", 60),
+                )],
+            );
+            assert_eq!(
+                decode_response(&soa_rr_pkt, 0x3004, "missing.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                Some(expected.min(60)),
+                "SOA rr_ttl={raw_ttl:#x}"
+            );
+
+            let soa_min_pkt = build_response_with_authority(
+                0x3005,
+                0x8183,
+                ("missing.test", RecordType::A),
+                &[],
+                &[(
+                    "test",
+                    DNS_TYPE_SOA,
+                    DNS_CLASS_IN,
+                    60,
+                    &build_soa_rdata("ns.test", "adm.test", raw_ttl),
+                )],
+            );
+            assert_eq!(
+                decode_response(&soa_min_pkt, 0x3005, "missing.test", RecordType::A)
+                    .unwrap()
+                    .min_ttl,
+                Some(expected.min(60)),
+                "SOA min={raw_ttl:#x}"
+            );
+        }
+
+        // Multiple A records: high-bit TTL must zero the minimum rather than losing to 60.
+        let mixed_a = build_response(
+            0x3006,
+            0x8180,
+            Some(("mixed.test", RecordType::A, DNS_CLASS_IN)),
+            &[
+                ("mixed.test", 1, DNS_CLASS_IN, 60, &v4),
+                ("mixed.test", 1, DNS_CLASS_IN, 0x8000_0001, &v4_b),
+            ],
+        );
+        assert_eq!(
+            decode_response(&mixed_a, 0x3006, "mixed.test", RecordType::A)
                 .unwrap()
                 .min_ttl,
             Some(0)
@@ -1461,6 +1722,19 @@ fn production_dns_soa_negative_ttl() {
     packet[p + 31] = min_b[2];
     packet[p + 32] = min_b[3];
 
+    let norm_rr = normalize_dns_ttl(rr_ttl);
+    let norm_min = normalize_dns_ttl(minimum);
+    assert!(
+        norm_rr
+            == if (rr_ttl & 0x8000_0000) != 0 {
+                0
+            } else {
+                rr_ttl
+            }
+    );
+    assert!(norm_rr <= 0x7fff_ffff);
+    assert!(norm_min <= 0x7fff_ffff);
+
     let mut scratch = [0u8; 4];
     assert!(
         extract_soa_negative_ttl_with_scratch(&packet[..p + trunc_len], p, 0, 0, 2, &mut scratch)
@@ -1472,14 +1746,16 @@ fn production_dns_soa_negative_ttl() {
     let valid_soa =
         trunc_len == 33 && rdlen == 22 && rclass == DNS_CLASS_IN && rtype == DNS_TYPE_SOA;
     if valid_soa {
-        assert!(result == Some(rr_ttl.min(minimum)));
+        assert!(result == Some(norm_rr.min(norm_min)));
     } else {
         assert!(result.is_none());
     }
 
     // Minimal 12-byte IN CNAME answer followed by 33-byte valid SOA authority:
-    // NXDOMAIN must fold CNAME TTL even when nscount == 0 or the SOA is truncated.
+    // Per RFC 2308 §2.2/§5, CNAME TTL can only tighten an existing valid SOA TTL;
+    // when nscount == 0 or the SOA is truncated/absent, negative caching is forbidden.
     let cname_ttl: u32 = kani::any();
+    let norm_cname = normalize_dns_ttl(cname_ttl);
     let cname_ttl_b = cname_ttl.to_be_bytes();
     let soa_trunc: usize = kani::any();
     kani::assume(soa_trunc <= 33);
@@ -1507,8 +1783,7 @@ fn production_dns_soa_negative_ttl() {
     cname_pkt[s + 32] = min_b[3];
 
     assert!(
-        extract_soa_negative_ttl_with_scratch(&cname_pkt[..s], p, 1, 0, 2, &mut scratch)
-            == Some(cname_ttl)
+        extract_soa_negative_ttl_with_scratch(&cname_pkt[..s], p, 1, 0, 2, &mut scratch).is_none()
     );
     let cname_and_soa = extract_soa_negative_ttl_with_scratch(
         &cname_pkt[..s + soa_trunc],
@@ -1519,8 +1794,22 @@ fn production_dns_soa_negative_ttl() {
         &mut scratch,
     );
     if soa_trunc == 33 {
-        assert!(cname_and_soa == Some(cname_ttl.min(rr_ttl.min(minimum))));
+        assert!(cname_and_soa == Some(norm_cname.min(norm_rr.min(norm_min))));
     } else {
-        assert!(cname_and_soa == Some(cname_ttl));
+        assert!(cname_and_soa.is_none());
+    }
+
+    let opt_cname = kani::any::<bool>().then_some(cname_ttl);
+    let opt_soa = kani::any::<bool>().then_some(rr_ttl);
+    let combined = combine_negative_ttl(opt_cname, opt_soa);
+    match opt_soa {
+        None => assert!(combined.is_none()),
+        Some(_) => {
+            let expected = match opt_cname {
+                Some(_) => norm_cname.min(norm_rr),
+                None => norm_rr,
+            };
+            assert!(combined == Some(expected));
+        }
     }
 }

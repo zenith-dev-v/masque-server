@@ -4,10 +4,26 @@ namespace Masque
 
 /-!
 Unbounded algebraic specifications for the shared async DNS cache:
-1. RFC 1035 / RFC 2308 TTL clamping and CNAME+SOA minimum folding.
+1. RFC 1035 / RFC 2181 §8 / RFC 2308 §2.2 & §5 / RFC 8484 §5.1 TTL normalization,
+   DoH HTTP Age subtraction, SOA-gated negative caching, and ceiling clamping.
 2. Unbounded LRU table well-formedness, expiry, zero-TTL invalidation, and tail eviction.
 3. Fail-closed dual-stack cache fast-path gating.
 -/
+
+def maxValidDnsTtl : Nat := 2147483647
+
+def normalizeDnsTtl (raw : Nat) : Nat :=
+  if raw > maxValidDnsTtl then 0 else raw
+
+inductive HttpAge where
+  | seconds (n : Nat)
+  | invalid
+deriving DecidableEq
+
+def applyHttpAge (wireTtl : Option Nat) (age : HttpAge) : Option Nat :=
+  match wireTtl, age with
+  | some t, .seconds a => some (normalizeDnsTtl t - a)
+  | _, _ => none
 
 def effPosTtl (wireTtl : Option Nat) (maxTtl : Nat) : Option Nat :=
   if maxTtl = 0 then
@@ -15,64 +31,140 @@ def effPosTtl (wireTtl : Option Nat) (maxTtl : Nat) : Option Nat :=
   else
     match wireTtl with
     | none => none
-    | some 0 => none
-    | some t => some (min t maxTtl)
+    | some t =>
+      let norm := normalizeDnsTtl t
+      if norm = 0 then none else some (min norm maxTtl)
 
 def effNegTtl (wireTtl : Option Nat) (maxNegTtl : Nat) : Option Nat :=
   if maxNegTtl = 0 then
     none
   else
     match wireTtl with
-    | some 0 => none
-    | some t => some (min t maxNegTtl)
-    | none => some maxNegTtl
+    | none => none
+    | some t =>
+      let norm := normalizeDnsTtl t
+      if norm = 0 then none else some (min norm maxNegTtl)
 
-def foldRfc2308NegTtl (cnameTtl soaRrTtl soaMin : Nat) : Nat :=
-  min cnameTtl (min soaRrTtl soaMin)
+def foldRfc2308NegTtl (cnameTtl : Option Nat) (soa : Option (Nat × Nat)) : Option Nat :=
+  match soa with
+  | none => none
+  | some (soaRrTtl, soaMin) =>
+    let soaEff := min (normalizeDnsTtl soaRrTtl) (normalizeDnsTtl soaMin)
+    match cnameTtl with
+    | none => some soaEff
+    | some c => some (min (normalizeDnsTtl c) soaEff)
+
+theorem normalize_dns_ttl_high_bit_zeroes (raw : Nat) :
+    (raw > maxValidDnsTtl → normalizeDnsTtl raw = 0) ∧
+    (raw ≤ maxValidDnsTtl → normalizeDnsTtl raw = raw) ∧
+    normalizeDnsTtl raw ≤ raw ∧
+    normalizeDnsTtl raw ≤ maxValidDnsTtl := by
+  unfold normalizeDnsTtl maxValidDnsTtl
+  by_cases h : raw > 2147483647 <;> simp [h] <;> omega
 
 theorem positive_ttl_zero_or_missing_bypasses (maxTtl : Nat) :
     effPosTtl none maxTtl = none ∧
     effPosTtl (some 0) maxTtl = none ∧
     effPosTtl (some 1) 0 = none := by
-  simp [effPosTtl]
+  simp [effPosTtl, normalizeDnsTtl, maxValidDnsTtl]
 
 theorem positive_ttl_bounded (t maxTtl eff : Nat)
     (h : effPosTtl (some t) maxTtl = some eff) :
-    1 ≤ eff ∧ eff ≤ t ∧ eff ≤ maxTtl := by
+    1 ≤ eff ∧ eff ≤ normalizeDnsTtl t ∧ eff ≤ t ∧ eff ≤ maxTtl := by
   unfold effPosTtl at h
   by_cases hm : maxTtl = 0
   · simp [hm] at h
-  · cases t with
-    | zero => simp [hm] at h
-    | succ k =>
-      simp [hm] at h
+  · by_cases hz : normalizeDnsTtl t = 0
+    · simp [hm, hz] at h
+    · simp [hm, hz] at h
       subst h
+      have hn : normalizeDnsTtl t ≤ t := by
+        unfold normalizeDnsTtl
+        split <;> omega
       omega
 
-theorem negative_ttl_zero_or_disabled_bypasses (maxNegTtl : Nat) (wireTtl : Option Nat) :
+theorem negative_ttl_missing_soa_zero_or_disabled_bypasses (maxNegTtl : Nat) (wireTtl : Option Nat) :
+    effNegTtl none maxNegTtl = none ∧
     effNegTtl (some 0) maxNegTtl = none ∧
     effNegTtl wireTtl 0 = none := by
-  simp [effNegTtl]
+  simp [effNegTtl, normalizeDnsTtl, maxValidDnsTtl]
 
 theorem negative_ttl_bounded (t maxNegTtl eff : Nat)
     (h : effNegTtl (some t) maxNegTtl = some eff) :
-    1 ≤ eff ∧ eff ≤ t ∧ eff ≤ maxNegTtl := by
+    1 ≤ eff ∧ eff ≤ normalizeDnsTtl t ∧ eff ≤ t ∧ eff ≤ maxNegTtl := by
   unfold effNegTtl at h
   by_cases hm : maxNegTtl = 0
   · simp [hm] at h
-  · cases t with
-    | zero => simp [hm] at h
-    | succ k =>
-      simp [hm] at h
+  · by_cases hz : normalizeDnsTtl t = 0
+    · simp [hm, hz] at h
+    · simp [hm, hz] at h
       subst h
+      have hn : normalizeDnsTtl t ≤ t := by
+        unfold normalizeDnsTtl
+        split <;> omega
       omega
 
-theorem rfc2308_negative_ttl_le_all (cnameTtl soaRrTtl soaMin : Nat) :
-    foldRfc2308NegTtl cnameTtl soaRrTtl soaMin ≤ cnameTtl ∧
-    foldRfc2308NegTtl cnameTtl soaRrTtl soaMin ≤ soaRrTtl ∧
-    foldRfc2308NegTtl cnameTtl soaRrTtl soaMin ≤ soaMin := by
-  unfold foldRfc2308NegTtl
+theorem rfc2308_negative_ttl_le_all (cnameTtl soaRrTtl soaMin eff : Nat)
+    (h : foldRfc2308NegTtl (some cnameTtl) (some (soaRrTtl, soaMin)) = some eff) :
+    eff ≤ normalizeDnsTtl cnameTtl ∧
+    eff ≤ normalizeDnsTtl soaRrTtl ∧
+    eff ≤ normalizeDnsTtl soaMin := by
+  unfold foldRfc2308NegTtl at h
+  simp at h
+  subst h
   omega
+
+theorem rfc2308_missing_soa_never_produces_ttl (cnameTtl : Option Nat) :
+    foldRfc2308NegTtl cnameTtl none = none := by
+  rfl
+
+theorem rfc2308_high_bit_rr_zeroes_negative_ttl (cnameTtl : Option Nat) (soaRrTtl soaMin : Nat) :
+    (soaRrTtl > maxValidDnsTtl ∨ soaMin > maxValidDnsTtl) →
+    foldRfc2308NegTtl cnameTtl (some (soaRrTtl, soaMin)) = some 0 := by
+  intro h
+  unfold foldRfc2308NegTtl normalizeDnsTtl
+  cases h with
+  | inl hrr =>
+    cases cnameTtl <;> simp [hrr]
+  | inr hmin =>
+    cases cnameTtl <;> simp [hmin]
+
+theorem doh_age_invalid_or_expired_bypasses (wireTtl : Option Nat) (t age maxTtl : Nat) :
+    effPosTtl (applyHttpAge wireTtl .invalid) maxTtl = none ∧
+    effNegTtl (applyHttpAge wireTtl .invalid) maxTtl = none ∧
+    (normalizeDnsTtl t ≤ age →
+      effPosTtl (applyHttpAge (some t) (.seconds age)) maxTtl = none ∧
+      effNegTtl (applyHttpAge (some t) (.seconds age)) maxTtl = none) := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases wireTtl <;> simp [applyHttpAge, effPosTtl]
+  · cases wireTtl <;> simp [applyHttpAge, effNegTtl]
+  · intro hexp
+    have hsub : normalizeDnsTtl t - age = 0 := by omega
+    simp only [applyHttpAge, hsub]
+    simp [effPosTtl, effNegTtl, normalizeDnsTtl, maxValidDnsTtl]
+
+theorem doh_age_subtracted_before_cap (t age maxTtl : Nat)
+    (hmax : 0 < maxTtl) (hlive : age < normalizeDnsTtl t) :
+    effPosTtl (applyHttpAge (some t) (.seconds age)) maxTtl = some (min (normalizeDnsTtl t - age) maxTtl) ∧
+    effNegTtl (applyHttpAge (some t) (.seconds age)) maxTtl = some (min (normalizeDnsTtl t - age) maxTtl) := by
+  have hbound : normalizeDnsTtl t - age ≤ maxValidDnsTtl := by
+    have hn : normalizeDnsTtl t ≤ maxValidDnsTtl := by
+      unfold normalizeDnsTtl
+      split <;> omega
+    omega
+  have hnorm : normalizeDnsTtl (normalizeDnsTtl t - age) = normalizeDnsTtl t - age :=
+    (normalize_dns_ttl_high_bit_zeroes (normalizeDnsTtl t - age)).2.1 hbound
+  have hne : normalizeDnsTtl t - age ≠ 0 := by omega
+  have hmaxne : maxTtl ≠ 0 := by omega
+  unfold applyHttpAge effPosTtl effNegTtl
+  simp [hmaxne, hnorm, hne]
+
+theorem doh_age_subtracted_before_cap_example :
+    effPosTtl (applyHttpAge (some 600) (.seconds 250)) 300 = some 300 ∧
+    effPosTtl (applyHttpAge (some 60) (.seconds 60)) 300 = none ∧
+    effNegTtl (applyHttpAge (some 600) (.seconds 250)) 300 = some 300 ∧
+    effNegTtl (applyHttpAge (some 60) (.seconds 60)) 300 = none := by
+  decide
 
 /-- MRU-at-head association list model of `LruTable` over arbitrary keys and capacity. -/
 structure LruEntry where
@@ -350,11 +442,17 @@ theorem candidates_fast_path_requires_no_prior_miss (ds : List CacheDecision) :
     have hne : d ≠ .cacheMiss := fun heq => hnot (heq ▸ hd)
     simp [hne]
 
+#print axioms normalize_dns_ttl_high_bit_zeroes
 #print axioms positive_ttl_zero_or_missing_bypasses
 #print axioms positive_ttl_bounded
-#print axioms negative_ttl_zero_or_disabled_bypasses
+#print axioms negative_ttl_missing_soa_zero_or_disabled_bypasses
 #print axioms negative_ttl_bounded
 #print axioms rfc2308_negative_ttl_le_all
+#print axioms rfc2308_missing_soa_never_produces_ttl
+#print axioms rfc2308_high_bit_rr_zeroes_negative_ttl
+#print axioms doh_age_invalid_or_expired_bypasses
+#print axioms doh_age_subtracted_before_cap
+#print axioms doh_age_subtracted_before_cap_example
 #print axioms lru_remove_preserves_wf
 #print axioms lru_get_preserves_wf
 #print axioms lru_insert_preserves_wf

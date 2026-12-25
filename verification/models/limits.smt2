@@ -158,49 +158,63 @@
 (check-sat)
 (pop)
 
-; Bounded shared async DNS cache TTL clamping and capacity conservation.
+; Bounded shared async DNS cache TTL normalization (RFC 2181 §8), DoH HTTP Age
+; subtraction (RFC 8484 §5.1), clamping, and capacity conservation.
 (declare-const dnsCacheWireTtl Int)
 (declare-const dnsCacheHasWireTtl Bool)
 (declare-const dnsCacheMaxTtl Int)
 (declare-const dnsCacheNegMaxTtl Int)
 (declare-const dnsCacheLive Int)
 (declare-const dnsCacheCap Int)
-(define-fun dns-pos-eff () Int
-  (ite (or (not dnsCacheHasWireTtl) (= dnsCacheWireTtl 0) (= dnsCacheMaxTtl 0))
+(declare-const dnsDohAge Int)
+(declare-const dnsDohAgeValid Bool)
+(define-fun dns-norm-ttl ((raw Int)) Int (ite (> raw 2147483647) 0 raw))
+(define-fun dns-aged-ttl () Int
+  (let ((norm (dns-norm-ttl dnsCacheWireTtl)))
+    (ite (<= norm dnsDohAge) 0 (- norm dnsDohAge))))
+(define-fun dns-eff-common ((cap Int)) Int
+  (ite (or (not dnsCacheHasWireTtl) (not dnsDohAgeValid) (= cap 0) (= dns-aged-ttl 0))
        0
-       (ite (< dnsCacheWireTtl dnsCacheMaxTtl) dnsCacheWireTtl dnsCacheMaxTtl)))
-(define-fun dns-neg-eff () Int
-  (ite (or (= dnsCacheNegMaxTtl 0) (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0)))
-       0
-       (ite (and dnsCacheHasWireTtl (< dnsCacheWireTtl dnsCacheNegMaxTtl))
-            dnsCacheWireTtl
-            dnsCacheNegMaxTtl)))
+       (ite (< dns-aged-ttl cap) dns-aged-ttl cap)))
+(define-fun dns-pos-eff () Int (dns-eff-common dnsCacheMaxTtl))
+(define-fun dns-neg-eff () Int (dns-eff-common dnsCacheNegMaxTtl))
 (define-fun dns-cache-next-live () Int
   (ite (= dnsCacheCap 0)
        0
        (ite (< dnsCacheLive dnsCacheCap) (+ dnsCacheLive 1) dnsCacheCap)))
 (push)
 (assert (and (<= 0 dnsCacheWireTtl 4294967295)
+             (<= 0 dnsDohAge 4294967295)
              (<= 1 dnsCacheMaxTtl 86400)
              (<= 0 dnsCacheNegMaxTtl 300)
              (<= 0 dnsCacheLive dnsCacheCap 65536)))
 (check-sat)
 (assert (or (< dns-pos-eff 0)
             (> dns-pos-eff dnsCacheMaxTtl)
-            (and dnsCacheHasWireTtl (> dnsCacheWireTtl 0) (< dns-pos-eff 1))
-            (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0) (distinct dns-pos-eff 0))
+            (and (not dnsCacheHasWireTtl) (distinct dns-pos-eff 0))
+            (and (not dnsDohAgeValid) (distinct dns-pos-eff 0))
+            (and (> dnsCacheWireTtl 2147483647) (distinct dns-pos-eff 0))
+            (and dnsCacheHasWireTtl (<= (dns-norm-ttl dnsCacheWireTtl) dnsDohAge)
+                 (distinct dns-pos-eff 0))
+            (and dnsCacheHasWireTtl dnsDohAgeValid (> dns-aged-ttl 0) (< dns-pos-eff 1))
             (< dns-neg-eff 0)
             (> dns-neg-eff dnsCacheNegMaxTtl)
-            (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0) (distinct dns-neg-eff 0))
+            (and (not dnsCacheHasWireTtl) (distinct dns-neg-eff 0))
+            (and (not dnsDohAgeValid) (distinct dns-neg-eff 0))
+            (and (> dnsCacheWireTtl 2147483647) (distinct dns-neg-eff 0))
+            (and dnsCacheHasWireTtl (<= (dns-norm-ttl dnsCacheWireTtl) dnsDohAge)
+                 (distinct dns-neg-eff 0))
             (< dns-cache-next-live 0)
             (> dns-cache-next-live dnsCacheCap)))
 (check-sat)
 (pop)
 
-; Bounded dual-stack DNS in-flight map and RFC 2308 CNAME+SOA negative TTL folding.
+; Bounded dual-stack DNS in-flight map and RFC 2308 §2.2/§5 SOA-gated negative TTL folding.
 (declare-const dnsMaxConcurrent Int)
 (declare-const dnsActiveLookups Int)
 (declare-const dnsInFlight Int)
+(declare-const dnsHasSoa Bool)
+(declare-const dnsHasCname Bool)
 (declare-const dnsCnameTtl Int)
 (declare-const dnsSoaRrTtl Int)
 (declare-const dnsSoaMin Int)
@@ -208,9 +222,12 @@
 (define-fun dns-max-in-flight () Int
   (ite (< (* 2 dnsMaxConcurrent) 64) 64 (* 2 dnsMaxConcurrent)))
 (define-fun dns-min2 ((a Int) (b Int)) Int (ite (< a b) a b))
-(define-fun dns-rfc2308-raw () Int (dns-min2 dnsCnameTtl (dns-min2 dnsSoaRrTtl dnsSoaMin)))
+(define-fun dns-rfc2308-soa () Int
+  (dns-min2 (dns-norm-ttl dnsSoaRrTtl) (dns-norm-ttl dnsSoaMin)))
+(define-fun dns-rfc2308-raw () Int
+  (ite dnsHasCname (dns-min2 (dns-norm-ttl dnsCnameTtl) dns-rfc2308-soa) dns-rfc2308-soa))
 (define-fun dns-rfc2308-eff () Int
-  (ite (or (= dnsNegCap 0) (= dns-rfc2308-raw 0))
+  (ite (or (not dnsHasSoa) (= dnsNegCap 0) (= dns-rfc2308-raw 0))
        0
        (dns-min2 dns-rfc2308-raw dnsNegCap)))
 (push)
@@ -226,9 +243,14 @@
             (> dnsInFlight dns-max-in-flight)
             (< dns-rfc2308-eff 0)
             (> dns-rfc2308-eff dnsNegCap)
-            (> dns-rfc2308-eff dnsCnameTtl)
-            (> dns-rfc2308-eff dnsSoaRrTtl)
-            (> dns-rfc2308-eff dnsSoaMin)
+            (and (not dnsHasSoa) (distinct dns-rfc2308-eff 0))
+            (and dnsHasSoa (or (> dnsSoaRrTtl 2147483647) (> dnsSoaMin 2147483647))
+                 (distinct dns-rfc2308-eff 0))
+            (and dnsHasSoa dnsHasCname (> dnsCnameTtl 2147483647)
+                 (distinct dns-rfc2308-eff 0))
+            (and dnsHasSoa (> dns-rfc2308-eff (dns-norm-ttl dnsSoaRrTtl)))
+            (and dnsHasSoa (> dns-rfc2308-eff (dns-norm-ttl dnsSoaMin)))
+            (and dnsHasSoa dnsHasCname (> dns-rfc2308-eff (dns-norm-ttl dnsCnameTtl)))
             (and (= dns-rfc2308-raw 0) (distinct dns-rfc2308-eff 0))))
 (check-sat)
 (pop)

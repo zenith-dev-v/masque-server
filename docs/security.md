@@ -111,11 +111,15 @@ snapshot must pass CIDR policy, and socket setup consumes that same snapshot
 rather than looking the name up again. This closes the policy/connect gap an
 attacker-controlled short-TTL name could otherwise use for DNS rebinding.
 Mixed allowed and denied answers fail closed. In `async` mode, validated
-positive and negative (`NXDOMAIN` / `NODATA`) records share a bounded LRU cache
-clamped by `dns.cache_max_ttl_secs` / `dns.cache_negative_ttl_secs` with
-in-flight coalescing; zero-TTL answers and errors (`SERVFAIL`, timeout,
-truncation, `TooManyRecords`) are never cached, and every caller still checks
-its own listener and account target policy against the returned snapshot.
+positive and negative (`NXDOMAIN` / `NODATA` with a valid RFC 2308 Authority `SOA`)
+records share a bounded LRU cache clamped by `dns.cache_max_ttl_secs` /
+`dns.cache_negative_ttl_secs` after RFC 2181 §8 high-bit TTL zeroing and
+RFC 8484 §5.1 DoH HTTP `Age` subtraction, with in-flight coalescing. Zero or
+high-bit TTLs, negative responses without a valid `SOA` (including NS referrals,
+orphan `CNAME`s, and malformed `SOA` records), DoH responses with expired or
+invalid/duplicate `Age` headers, and errors (`SERVFAIL`, timeout, truncation,
+`TooManyRecords`) are never cached, and every caller still checks its own
+listener and account target policy against the returned snapshot.
 
 IPv4-mapped IPv6 targets (for example `::ffff:127.0.0.1`) are checked as their
 IPv4 address, so IPv6 allow rules cannot bypass IPv4 deny rules. Explicit

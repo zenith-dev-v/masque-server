@@ -3,22 +3,88 @@
 //! Kept free of external crate dependencies so Kani harnesses in `verification/rust`
 //! can import and verify the production cache algorithms directly.
 
-/// Compute the effective cache lifetime in seconds for a positive DNS answer.
-///
-/// Zero or missing wire TTLs bypass the cache (RFC 1035 §3.2.1).
+/// Normalize a DNS TTL per RFC 2181 §8: any value with the high bit set is
+/// treated as zero rather than masking off the sign bit.
 #[inline]
-pub(crate) const fn effective_positive_ttl_secs(
-    wire_min_ttl: Option<u32>,
-    max_ttl_secs: u64,
-) -> Option<u64> {
+pub(crate) const fn normalize_ttl_secs(raw: u32) -> u32 {
+    if (raw & 0x8000_0000) != 0 { 0 } else { raw }
+}
+
+/// Parsed HTTP `Age` header value (RFC 9111 §5.1 / RFC 8484 §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpAge {
+    Seconds(u32),
+    Invalid,
+}
+
+/// Parse an HTTP `Age` field value strictly as ASCII `delta-seconds` within `u32`.
+///
+/// Trims optional HTTP whitespace (SP/HTAB). Empty values, signs, internal
+/// whitespace, non-digits, and values overflowing `u32` return `HttpAge::Invalid`
+/// so callers conservatively skip caching.
+pub(crate) fn parse_http_age_value(raw: &str) -> HttpAge {
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return HttpAge::Invalid;
+    }
+    let mut secs: u32 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return HttpAge::Invalid;
+        }
+        let digit = u32::from(byte - b'0');
+        let Some(next) = secs.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
+            return HttpAge::Invalid;
+        };
+        secs = next;
+    }
+    HttpAge::Seconds(secs)
+}
+
+/// Merge an observed HTTP `Age` header line with any previously seen value.
+///
+/// Duplicate `Age` headers or non-UTF-8 values fail closed to `HttpAge::Invalid`.
+pub(crate) fn merge_http_age_header(
+    existing: Option<HttpAge>,
+    raw: Option<&str>,
+) -> Option<HttpAge> {
+    if existing.is_some() {
+        return Some(HttpAge::Invalid);
+    }
+    let Some(value) = raw else {
+        return Some(HttpAge::Invalid);
+    };
+    Some(parse_http_age_value(value))
+}
+
+/// Apply an HTTP `Age` header to a DNS wire TTL before local ceiling clamping
+/// (RFC 8484 §5.1).
+///
+/// Invalid `Age` headers or absent TTLs yield `None` (do not cache). High-bit
+/// TTLs are normalized to `0` before subtracting `Age`.
+#[inline]
+pub(crate) const fn apply_http_age_to_ttl(wire_min_ttl: Option<u32>, age: HttpAge) -> Option<u32> {
+    match (wire_min_ttl, age) {
+        (Some(ttl), HttpAge::Seconds(age_secs)) => {
+            Some(normalize_ttl_secs(ttl).saturating_sub(age_secs))
+        }
+        (None, _) | (_, HttpAge::Invalid) => None,
+    }
+}
+
+#[inline]
+const fn effective_clamped_ttl_secs(wire_min_ttl: Option<u32>, max_ttl_secs: u64) -> Option<u64> {
     if max_ttl_secs == 0 {
         return None;
     }
     match wire_min_ttl {
-        Some(0) | None => None,
-        Some(ttl) => {
-            let ttl = ttl as u64;
-            if ttl < max_ttl_secs {
+        None => None,
+        Some(raw) => {
+            let ttl = normalize_ttl_secs(raw) as u64;
+            if ttl == 0 {
+                None
+            } else if ttl < max_ttl_secs {
                 Some(ttl)
             } else {
                 Some(max_ttl_secs)
@@ -27,31 +93,29 @@ pub(crate) const fn effective_positive_ttl_secs(
     }
 }
 
+/// Compute the effective cache lifetime in seconds for a positive DNS answer.
+///
+/// Zero, high-bit (RFC 2181 §8), or missing wire TTLs bypass the cache (RFC 1035 §3.2.1).
+#[inline]
+pub(crate) const fn effective_positive_ttl_secs(
+    wire_min_ttl: Option<u32>,
+    max_ttl_secs: u64,
+) -> Option<u64> {
+    effective_clamped_ttl_secs(wire_min_ttl, max_ttl_secs)
+}
+
 /// Compute the effective cache lifetime in seconds for a negative DNS answer
 /// (`NXDOMAIN` or `NoError` NODATA).
 ///
-/// An explicit zero SOA negative TTL bypasses negative caching. When no SOA
-/// record is present, `max_negative_ttl_secs` bounds the negative entry.
+/// Per RFC 2308 §2.2/§5, negative entries are cached only when a valid SOA
+/// produced a non-zero effective TTL. Missing, invalid, zero, or high-bit TTLs
+/// bypass negative caching.
 #[inline]
 pub(crate) const fn effective_negative_ttl_secs(
     wire_min_ttl: Option<u32>,
     max_negative_ttl_secs: u64,
 ) -> Option<u64> {
-    if max_negative_ttl_secs == 0 {
-        return None;
-    }
-    match wire_min_ttl {
-        Some(0) => None,
-        Some(ttl) => {
-            let ttl = ttl as u64;
-            if ttl < max_negative_ttl_secs {
-                Some(ttl)
-            } else {
-                Some(max_negative_ttl_secs)
-            }
-        }
-        None => Some(max_negative_ttl_secs),
-    }
+    effective_clamped_ttl_secs(wire_min_ttl, max_negative_ttl_secs)
 }
 
 /// Key-to-slot index abstraction allowing `FxHashMap` in production and a small

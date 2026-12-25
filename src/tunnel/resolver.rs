@@ -395,14 +395,18 @@ fn candidate_names(
     Ok(out)
 }
 
-enum FailoverOutcome {
-    Addresses {
-        addresses: Vec<IpAddr>,
-        min_ttl: Option<u32>,
-    },
-    NxDomain {
-        min_ttl: Option<u32>,
-    },
+/// Resolution outcome for the current caller, kept separate from whether the
+/// response is eligible for caching (`FailoverOutcome::cache_ttl`).
+enum ResolutionData {
+    Addresses(Vec<IpAddr>),
+    Empty,
+}
+
+struct FailoverOutcome {
+    data: ResolutionData,
+    /// Validated wire cache TTL after RFC 2181 §8 normalization and any RFC 8484
+    /// DoH `Age` subtraction. `None` or `Some(0)` means do not store in cache.
+    cache_ttl: Option<u32>,
 }
 
 fn cache_family_order(strategy: DnsIpStrategy) -> CacheFamilyOrder {
@@ -500,17 +504,21 @@ async fn query_candidate_cached(
 ) -> Result<Vec<IpAddr>, ExchangeError> {
     match ip_strategy {
         DnsIpStrategy::Ipv4Only => {
-            match query_qtype_cached(cache, host, RecordType::A, upstreams, query_timeout).await? {
-                FailoverOutcome::Addresses { addresses, .. } => Ok(dedup_ips(addresses)),
-                FailoverOutcome::NxDomain { .. } => Ok(Vec::new()),
+            match query_qtype_cached(cache, host, RecordType::A, upstreams, query_timeout)
+                .await?
+                .data
+            {
+                ResolutionData::Addresses(addresses) => Ok(dedup_ips(addresses)),
+                ResolutionData::Empty => Ok(Vec::new()),
             }
         }
         DnsIpStrategy::Ipv6Only => {
             match query_qtype_cached(cache, host, RecordType::Aaaa, upstreams, query_timeout)
                 .await?
+                .data
             {
-                FailoverOutcome::Addresses { addresses, .. } => Ok(dedup_ips(addresses)),
-                FailoverOutcome::NxDomain { .. } => Ok(Vec::new()),
+                ResolutionData::Addresses(addresses) => Ok(dedup_ips(addresses)),
+                ResolutionData::Empty => Ok(Vec::new()),
             }
         }
         DnsIpStrategy::Ipv4First => {
@@ -550,33 +558,48 @@ async fn query_qtype_cached(
         match cache.lookup_or_join(key, now) {
             LookupDecision::Hit(hit) => {
                 return Ok(match hit {
-                    CacheValue::Addresses(addrs) => FailoverOutcome::Addresses {
-                        addresses: addrs.to_vec(),
-                        min_ttl: None,
+                    CacheValue::Addresses(addrs) => FailoverOutcome {
+                        data: ResolutionData::Addresses(addrs.to_vec()),
+                        cache_ttl: None,
                     },
-                    CacheValue::Negative => FailoverOutcome::NxDomain { min_ttl: None },
+                    CacheValue::Negative => FailoverOutcome {
+                        data: ResolutionData::Empty,
+                        cache_ttl: None,
+                    },
                 });
             }
             LookupDecision::Leader(guard) => {
                 let result = query_with_failover(host, qtype, upstreams, query_timeout).await;
                 let now = tokio::time::Instant::now();
                 match result {
-                    Ok(FailoverOutcome::Addresses { addresses, min_ttl }) => {
+                    Ok(FailoverOutcome {
+                        data: ResolutionData::Addresses(addresses),
+                        cache_ttl,
+                    }) => {
                         let deduped = dedup_ips(addresses);
                         if deduped.is_empty() {
-                            guard.complete_negative(min_ttl, now);
-                            return Ok(FailoverOutcome::NxDomain { min_ttl });
+                            guard.complete_negative(cache_ttl, now);
+                            return Ok(FailoverOutcome {
+                                data: ResolutionData::Empty,
+                                cache_ttl,
+                            });
                         }
                         let shared: Arc<[IpAddr]> = Arc::from(deduped.clone());
-                        guard.complete_positive(shared, min_ttl, now);
-                        return Ok(FailoverOutcome::Addresses {
-                            addresses: deduped,
-                            min_ttl,
+                        guard.complete_positive(shared, cache_ttl, now);
+                        return Ok(FailoverOutcome {
+                            data: ResolutionData::Addresses(deduped),
+                            cache_ttl,
                         });
                     }
-                    Ok(FailoverOutcome::NxDomain { min_ttl }) => {
-                        guard.complete_negative(min_ttl, now);
-                        return Ok(FailoverOutcome::NxDomain { min_ttl });
+                    Ok(FailoverOutcome {
+                        data: ResolutionData::Empty,
+                        cache_ttl,
+                    }) => {
+                        guard.complete_negative(cache_ttl, now);
+                        return Ok(FailoverOutcome {
+                            data: ResolutionData::Empty,
+                            cache_ttl,
+                        });
                     }
                     Err(ExchangeError::SnapshotIncomplete(error)) => {
                         let msg = error.to_string();
@@ -599,13 +622,16 @@ async fn query_qtype_cached(
             LookupDecision::Follower(waiter) => match waiter.wait().await {
                 InFlightOutcome::LeaderCancelled => continue,
                 InFlightOutcome::Addresses(addrs) => {
-                    return Ok(FailoverOutcome::Addresses {
-                        addresses: addrs.to_vec(),
-                        min_ttl: None,
+                    return Ok(FailoverOutcome {
+                        data: ResolutionData::Addresses(addrs.to_vec()),
+                        cache_ttl: None,
                     });
                 }
                 InFlightOutcome::Negative => {
-                    return Ok(FailoverOutcome::NxDomain { min_ttl: None });
+                    return Ok(FailoverOutcome {
+                        data: ResolutionData::Empty,
+                        cache_ttl: None,
+                    });
                 }
                 InFlightOutcome::SnapshotIncomplete(msg) => {
                     return Err(ExchangeError::SnapshotIncomplete(io::Error::new(
@@ -626,9 +652,10 @@ async fn query_qtype_cached(
 
 fn classify_dual_stack_family(result: &Result<FailoverOutcome, ExchangeError>) -> DualStackFamily {
     match result {
-        Ok(FailoverOutcome::Addresses { addresses, .. }) if !addresses.is_empty() => {
-            DualStackFamily::Addresses
-        }
+        Ok(FailoverOutcome {
+            data: ResolutionData::Addresses(addresses),
+            ..
+        }) if !addresses.is_empty() => DualStackFamily::Addresses,
         Ok(_) => DualStackFamily::Empty,
         Err(ExchangeError::SnapshotIncomplete(_)) => DualStackFamily::SnapshotIncomplete,
         Err(ExchangeError::Io(error)) if error.kind() == ErrorKind::TimedOut => {
@@ -640,7 +667,10 @@ fn classify_dual_stack_family(result: &Result<FailoverOutcome, ExchangeError>) -
 
 fn extract_dual_stack_addresses(result: Result<FailoverOutcome, ExchangeError>) -> Vec<IpAddr> {
     match result {
-        Ok(FailoverOutcome::Addresses { addresses, .. }) => dedup_ips(addresses),
+        Ok(FailoverOutcome {
+            data: ResolutionData::Addresses(addresses),
+            ..
+        }) => dedup_ips(addresses),
         _ => Vec::new(),
     }
 }
@@ -737,18 +767,26 @@ async fn query_with_failover(
         ) {
             FailoverStep::AcceptAddresses => {
                 if let Ok(Ok(response)) = result {
-                    return Ok(FailoverOutcome::Addresses {
-                        addresses: response.addresses,
-                        min_ttl: response.min_ttl,
+                    let data = if response.addresses.is_empty() {
+                        ResolutionData::Empty
+                    } else {
+                        ResolutionData::Addresses(response.addresses)
+                    };
+                    return Ok(FailoverOutcome {
+                        data,
+                        cache_ttl: response.min_ttl,
                     });
                 }
             }
             FailoverStep::AcceptNxDomain => {
-                let min_ttl = match result {
+                let cache_ttl = match result {
                     Ok(Ok(response)) => response.min_ttl,
                     _ => None,
                 };
-                return Ok(FailoverOutcome::NxDomain { min_ttl });
+                return Ok(FailoverOutcome {
+                    data: ResolutionData::Empty,
+                    cache_ttl,
+                });
             }
             FailoverStep::FailSnapshotIncomplete => {
                 if let Ok(Err(error)) = result {
@@ -774,18 +812,26 @@ async fn query_with_failover(
                     ) {
                         FailoverStep::AcceptAddresses => {
                             if let Ok(Ok(response)) = tcp_result {
-                                return Ok(FailoverOutcome::Addresses {
-                                    addresses: response.addresses,
-                                    min_ttl: response.min_ttl,
+                                let data = if response.addresses.is_empty() {
+                                    ResolutionData::Empty
+                                } else {
+                                    ResolutionData::Addresses(response.addresses)
+                                };
+                                return Ok(FailoverOutcome {
+                                    data,
+                                    cache_ttl: response.min_ttl,
                                 });
                             }
                         }
                         FailoverStep::AcceptNxDomain => {
-                            let min_ttl = match tcp_result {
+                            let cache_ttl = match tcp_result {
                                 Ok(Ok(response)) => response.min_ttl,
                                 _ => None,
                             };
-                            return Ok(FailoverOutcome::NxDomain { min_ttl });
+                            return Ok(FailoverOutcome {
+                                data: ResolutionData::Empty,
+                                cache_ttl,
+                            });
                         }
                         FailoverStep::FailSnapshotIncomplete => {
                             if let Ok(Err(error)) = tcp_result {
@@ -2769,5 +2815,593 @@ mod tests {
             .expect("watch waiter must never lose wakeup");
         }
         assert_eq!(cache.in_flight_len(), 0);
+    }
+
+    #[test]
+    fn doh_age_parsing_and_clamping_order_follow_rfc8484() {
+        use self::cache_core::{
+            HttpAge, apply_http_age_to_ttl, effective_negative_ttl_secs,
+            effective_positive_ttl_secs, merge_http_age_header, parse_http_age_value,
+        };
+
+        assert_eq!(parse_http_age_value("0"), HttpAge::Seconds(0));
+        assert_eq!(parse_http_age_value(" 250\t"), HttpAge::Seconds(250));
+        assert_eq!(
+            parse_http_age_value("4294967295"),
+            HttpAge::Seconds(u32::MAX)
+        );
+        for invalid in [
+            "",
+            "   ",
+            "abc",
+            "-1",
+            "+1",
+            "10 20",
+            "10, 20",
+            "4294967296",
+        ] {
+            assert_eq!(
+                parse_http_age_value(invalid),
+                HttpAge::Invalid,
+                "invalid={invalid:?}"
+            );
+        }
+        assert_eq!(
+            merge_http_age_header(Some(HttpAge::Seconds(1)), Some("2")),
+            Some(HttpAge::Invalid)
+        );
+        assert_eq!(merge_http_age_header(None, None), Some(HttpAge::Invalid));
+
+        // RFC 8484 §5.1 ordering: subtract Age before clamping to local max TTL.
+        let remaining = apply_http_age_to_ttl(Some(600), HttpAge::Seconds(250));
+        assert_eq!(remaining, Some(350));
+        assert_eq!(effective_positive_ttl_secs(remaining, 300), Some(300));
+        assert_eq!(effective_negative_ttl_secs(remaining, 300), Some(300));
+
+        // Age == TTL or Age > TTL must bypass caching for both positive and negative responses.
+        for age in [60_u32, 120_u32] {
+            let rem = apply_http_age_to_ttl(Some(60), HttpAge::Seconds(age));
+            assert_eq!(rem, Some(0));
+            assert_eq!(effective_positive_ttl_secs(rem, 300), None);
+            assert_eq!(effective_negative_ttl_secs(rem, 300), None);
+        }
+
+        // Absent TTL or invalid Age always bypasses caching.
+        assert_eq!(apply_http_age_to_ttl(None, HttpAge::Seconds(0)), None);
+        assert_eq!(apply_http_age_to_ttl(Some(60), HttpAge::Invalid), None);
+        assert_eq!(effective_negative_ttl_secs(None, 30), None);
+
+        // RFC 2181 §8 high-bit TTL normalizes to 0 before Age subtraction.
+        assert_eq!(
+            apply_http_age_to_ttl(Some(0x8000_0001), HttpAge::Seconds(0)),
+            Some(0)
+        );
+        assert_eq!(
+            effective_positive_ttl_secs(
+                apply_http_age_to_ttl(Some(0x8000_0001), HttpAge::Seconds(10)),
+                300
+            ),
+            None
+        );
+        assert_eq!(
+            effective_positive_ttl_secs(
+                apply_http_age_to_ttl(Some(0x7fff_ffff), HttpAge::Seconds(10)),
+                300
+            ),
+            Some(300)
+        );
+    }
+
+    async fn spawn_doh_age_servers(
+        dir: &std::path::Path,
+        responses: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    ) -> (
+        std::path::PathBuf,
+        SocketAddr,
+        SocketAddr,
+        Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ) {
+        let (ca_path, cert_path, key_path) =
+            generate_ca_and_leaf(dir, "dns.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let counts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        let build_payload =
+            |q: &[u8], counts: &Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>| {
+                let mut pos = 12usize;
+                let mut name = String::new();
+                while pos < q.len() && q[pos] != 0 {
+                    let len = usize::from(q[pos]);
+                    pos += 1;
+                    if !name.is_empty() {
+                        name.push('.');
+                    }
+                    name.push_str(&String::from_utf8_lossy(&q[pos..pos + len]));
+                    pos += len;
+                }
+                let n = {
+                    let mut map = counts.lock().unwrap();
+                    let entry = map.entry(name.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let ip = [192, 0, 2, (n.min(254)) as u8];
+                let resp = if name.starts_with("neg-") {
+                    build_custom_dns_response(q, 3, false, &[], Some((60, 60)))
+                } else if name.starts_with("clamp-") {
+                    build_custom_dns_response(q, 0, false, &[(1, 600, &ip)], None)
+                } else {
+                    build_custom_dns_response(q, 0, false, &[(1, 60, &ip)], None)
+                };
+                (name, resp)
+            };
+
+        // HTTP/2 DoH server
+        let mut h2_builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        h2_builder.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
+        h2_builder.set_alpn_select_callback(|_, client| {
+            boring::ssl::select_next_proto(b"\x02h2\x08http/1.1", client)
+                .ok_or(boring::ssl::AlpnError::NOACK)
+        });
+        h2_builder.set_certificate_chain_file(&cert_path).unwrap();
+        h2_builder
+            .set_private_key_file(&key_path, boring::ssl::SslFiletype::PEM)
+            .unwrap();
+        let h2_acceptor = Arc::new(h2_builder.build());
+        let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let h2_counts = Arc::clone(&counts);
+        let h2_ages = Arc::clone(&responses);
+        let h2_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = h2_listener.accept().await {
+                let acceptor = Arc::clone(&h2_acceptor);
+                let counts = Arc::clone(&h2_counts);
+                let ages = Arc::clone(&h2_ages);
+                tokio::spawn(async move {
+                    let Ok(tls) = tokio_boring::accept(&acceptor, tcp).await else {
+                        return;
+                    };
+                    let Ok(mut conn) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let counts = Arc::clone(&counts);
+                        let ages = Arc::clone(&ages);
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut q = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                q.extend_from_slice(&chunk);
+                            }
+                            let (name, resp) = build_payload(&q, &counts);
+                            let mut builder = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/dns-message");
+                            let headers = ages.lock().unwrap().get(&name).cloned();
+                            if let Some(vals) = headers {
+                                for v in vals {
+                                    builder = builder.header("age", v);
+                                }
+                            }
+                            let response = builder.body(()).unwrap();
+                            if let Ok(mut send) = respond.send_response(response, false) {
+                                let _ = send.send_data(Bytes::from(resp), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        // HTTP/1.1 DoH server
+        let mut h1_builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        h1_builder.set_alpn_select_callback(|_, client| {
+            boring::ssl::select_next_proto(b"\x08http/1.1", client)
+                .ok_or(boring::ssl::AlpnError::NOACK)
+        });
+        h1_builder.set_certificate_chain_file(&cert_path).unwrap();
+        h1_builder
+            .set_private_key_file(&key_path, boring::ssl::SslFiletype::PEM)
+            .unwrap();
+        let h1_acceptor = Arc::new(h1_builder.build());
+        let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_addr = h1_listener.local_addr().unwrap();
+        let h1_counts = Arc::clone(&counts);
+        let h1_ages = Arc::clone(&responses);
+        let h1_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = h1_listener.accept().await {
+                let acceptor = Arc::clone(&h1_acceptor);
+                let counts = Arc::clone(&h1_counts);
+                let ages = Arc::clone(&h1_ages);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = tokio_boring::accept(&acceptor, tcp).await else {
+                        return;
+                    };
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0_u8; 4096];
+                    loop {
+                        let Ok(n) = tls.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = std::str::from_utf8(&req_buf[..pos]).unwrap();
+                            let clen = headers
+                                .lines()
+                                .find_map(|l| {
+                                    l.split_once(':')
+                                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap();
+                            if req_buf.len() >= pos + 4 + clen {
+                                let q = &req_buf[pos + 4..pos + 4 + clen];
+                                let (name, resp) = build_payload(q, &counts);
+                                let mut age_lines = String::new();
+                                let hdrs = ages.lock().unwrap().get(&name).cloned();
+                                if let Some(vals) = hdrs {
+                                    for v in vals {
+                                        age_lines.push_str(&format!("Age: {v}\r\n"));
+                                    }
+                                }
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\n{age_lines}Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    resp.len()
+                                );
+                                let _ = tls.write_all(head.as_bytes()).await;
+                                let _ = tls.write_all(&resp).await;
+                                let _ = tls.flush().await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (ca_path, h2_addr, h1_addr, counts, h2_task, h1_task)
+    }
+
+    #[tokio::test]
+    async fn doh_h2_and_h1_subtract_http_age_for_positive_and_negative_cache() {
+        let dir = ScratchDir::new("masque-doh-age");
+        let mut age_map = std::collections::HashMap::new();
+        for transport in ["h2", "h1"] {
+            age_map.insert(format!("lt-{transport}.example.test"), vec!["20".into()]);
+            age_map.insert(
+                format!("clamp-{transport}.example.test"),
+                vec!["250".into()],
+            );
+            age_map.insert(format!("eq-{transport}.example.test"), vec!["60".into()]);
+            age_map.insert(format!("gt-{transport}.example.test"), vec!["120".into()]);
+            age_map.insert(
+                format!("bad-{transport}.example.test"),
+                vec!["invalid".into()],
+            );
+            age_map.insert(
+                format!("ovf-{transport}.example.test"),
+                vec!["4294967296".into()],
+            );
+            age_map.insert(
+                format!("dup-{transport}.example.test"),
+                vec!["1".into(), "2".into()],
+            );
+            age_map.insert(
+                format!("neg-lt-{transport}.example.test"),
+                vec!["20".into()],
+            );
+            age_map.insert(
+                format!("neg-eq-{transport}.example.test"),
+                vec!["60".into()],
+            );
+            age_map.insert(
+                format!("neg-gt-{transport}.example.test"),
+                vec!["120".into()],
+            );
+        }
+        let (ca_path, h2_addr, h1_addr, counts, h2_task, h1_task) =
+            spawn_doh_age_servers(&dir.0, Arc::new(std::sync::Mutex::new(age_map))).await;
+
+        for (label, addr) in [("h2", h2_addr), ("h1", h1_addr)] {
+            let dns = DnsSection {
+                mode: DnsMode::Async,
+                ip_strategy: DnsIpStrategy::Ipv4Only,
+                query_timeout_secs: 3,
+                use_hosts_file: false,
+                cache_max_entries: 32,
+                cache_max_ttl_secs: 300,
+                cache_negative_ttl_secs: 300,
+                ca_cert_path: Some(ca_path.clone()),
+                upstreams: vec![format!("https://{addr}/dns-query#dns.example.test")],
+                ..DnsSection::default()
+            };
+            let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+            let cache = match resolver.engine.as_ref() {
+                ResolverEngine::Async {
+                    cache: Some(cache), ..
+                } => Arc::clone(cache),
+                _ => unreachable!(),
+            };
+
+            // Absent Age and Age < TTL cache for both positive and valid-SOA negative responses.
+            for host in [
+                format!("absent-{label}.example.test"),
+                format!("lt-{label}.example.test"),
+            ] {
+                let first = resolver.lookup(host.clone(), 443).await.unwrap();
+                let second = resolver.lookup(host.clone(), 443).await.unwrap();
+                assert_eq!(first, second, "{host}");
+                assert_eq!(
+                    counts.lock().unwrap().get(&host).copied(),
+                    Some(1),
+                    "{host}"
+                );
+            }
+            for host in [
+                format!("neg-absent-{label}.example.test"),
+                format!("neg-lt-{label}.example.test"),
+            ] {
+                assert_eq!(
+                    resolver.lookup(host.clone(), 443).await.unwrap_err().kind(),
+                    ErrorKind::NotFound,
+                    "{host}"
+                );
+                assert_eq!(
+                    resolver.lookup(host.clone(), 443).await.unwrap_err().kind(),
+                    ErrorKind::NotFound,
+                    "{host}"
+                );
+                assert_eq!(
+                    counts.lock().unwrap().get(&host).copied(),
+                    Some(1),
+                    "{host}"
+                );
+            }
+
+            // TTL=600, Age=250, cap=300 => remaining TTL is 300s (not 50s).
+            let clamp_host = format!("clamp-{label}.example.test");
+            let before = tokio::time::Instant::now();
+            resolver.lookup(clamp_host.clone(), 443).await.unwrap();
+            let after = tokio::time::Instant::now();
+            assert!(
+                cache
+                    .get(
+                        &clamp_host,
+                        RecordType::A,
+                        before + Duration::from_secs(299)
+                    )
+                    .is_some(),
+                "{clamp_host} must stay cached at +299s"
+            );
+            assert!(
+                cache
+                    .get(&clamp_host, RecordType::A, after + Duration::from_secs(300))
+                    .is_none(),
+                "{clamp_host} must expire by +300s"
+            );
+
+            // Age == TTL, Age > TTL, invalid, overflowing, and duplicate Age must never cache.
+            for host in [
+                format!("eq-{label}.example.test"),
+                format!("gt-{label}.example.test"),
+                format!("bad-{label}.example.test"),
+                format!("ovf-{label}.example.test"),
+                format!("dup-{label}.example.test"),
+            ] {
+                let first = resolver.lookup(host.clone(), 443).await.unwrap();
+                let second = resolver.lookup(host.clone(), 443).await.unwrap();
+                assert_eq!(
+                    first[0].ip(),
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    "{host}"
+                );
+                assert_eq!(
+                    second[0].ip(),
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+                    "{host}"
+                );
+                assert_eq!(
+                    counts.lock().unwrap().get(&host).copied(),
+                    Some(2),
+                    "{host}"
+                );
+                assert!(
+                    cache
+                        .get(&host, RecordType::A, tokio::time::Instant::now())
+                        .is_none(),
+                    "{host} must not be cached"
+                );
+            }
+            for host in [
+                format!("neg-eq-{label}.example.test"),
+                format!("neg-gt-{label}.example.test"),
+            ] {
+                assert_eq!(
+                    resolver.lookup(host.clone(), 443).await.unwrap_err().kind(),
+                    ErrorKind::NotFound,
+                    "{host}"
+                );
+                assert_eq!(
+                    resolver.lookup(host.clone(), 443).await.unwrap_err().kind(),
+                    ErrorKind::NotFound,
+                    "{host}"
+                );
+                assert_eq!(
+                    counts.lock().unwrap().get(&host).copied(),
+                    Some(2),
+                    "{host}"
+                );
+            }
+        }
+
+        h2_task.abort();
+        h1_task.abort();
+    }
+
+    async fn assert_requeries_and_recovers<F>(host: &str, first_response: F)
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let (addr, count, task) = spawn_counting_udp_dns(move |q, n| {
+            if n == 1 {
+                first_response(q)
+            } else {
+                build_custom_dns_response(q, 0, false, &[(1, 60, &[192, 0, 2, n as u8])], None)
+            }
+        })
+        .await;
+        let cfg = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let budget = ResolverBudget::from_config(&cfg).unwrap();
+        let _first = budget.connection().lookup(host.to_owned(), 443).await;
+        let second = budget.connection().lookup(host.to_owned(), 443).await;
+        task.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "host={host}: {second:?}");
+        assert_eq!(
+            second.unwrap()[0].ip(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            "host={host}"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_cache_skips_nxdomain_without_soa_and_recovers() {
+        assert_requeries_and_recovers("absent-soa.test", |q| {
+            build_custom_dns_response(q, 3, false, &[], None)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_skips_malformed_soa_and_recovers() {
+        assert_requeries_and_recovers("malformed-soa.test", |q| {
+            let mut resp = build_custom_dns_response(q, 3, false, &[], None);
+            resp[9] = 1; // NSCOUNT = 1
+            resp.extend_from_slice(&[0, 0, 6, 0, 1, 0, 0, 0, 60, 0, 5, 1, 2, 3, 4, 5]);
+            resp
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_skips_ns_referral_without_soa_and_recovers() {
+        assert_requeries_and_recovers("referral.test", |q| {
+            let mut resp = build_custom_dns_response(q, 0, false, &[], None);
+            resp[9] = 1; // NSCOUNT = 1
+            resp.extend_from_slice(&[
+                0xc0, 0x0c, 0, 2, 0, 1, 0, 0, 0, 60, 0, 5, 2, b'n', b's', 0xc0, 0x0c,
+            ]);
+            resp
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_skips_orphan_cname_without_soa_and_recovers() {
+        assert_requeries_and_recovers("orphan-cname.test", |q| {
+            build_custom_dns_response(q, 0, false, &[(5, 10, b"\x03alt\x04test\0")], None)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn positive_cache_treats_high_bit_rr_ttl_as_zero_and_recovers() {
+        for raw_ttl in [0x8000_0000_u32, 0x8000_0001_u32, 0xffff_ffff_u32] {
+            assert_requeries_and_recovers("highbit-rr.test", move |q| {
+                build_custom_dns_response(q, 0, false, &[(1, raw_ttl, &[192, 0, 2, 1])], None)
+            })
+            .await;
+        }
+
+        // Valid maximum RFC 2181 TTL (0x7fff_ffff) still caches normally.
+        let (addr, count, task) = spawn_counting_udp_dns(|q, n| {
+            build_custom_dns_response(
+                q,
+                0,
+                false,
+                &[(1, 0x7fff_ffff, &[192, 0, 2, n as u8])],
+                None,
+            )
+        })
+        .await;
+        let cfg = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            cache_max_ttl_secs: 300,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&cfg).unwrap().connection();
+        let first = resolver.lookup("max-valid.test".into(), 443).await.unwrap();
+        let second = resolver.lookup("max-valid.test".into(), 443).await.unwrap();
+        task.abort();
+        assert_eq!(first, second);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_treats_high_bit_soa_ttl_as_zero_and_recovers() {
+        for (rr_ttl, minimum) in [
+            (0x8000_0000_u32, 100_u32),
+            (0x8000_0001_u32, 100_u32),
+            (0xffff_ffff_u32, 100_u32),
+            (100_u32, 0x8000_0001_u32),
+        ] {
+            assert_requeries_and_recovers("highbit-soa.test", move |q| {
+                build_custom_dns_response(q, 3, false, &[], Some((rr_ttl, minimum)))
+            })
+            .await;
+        }
+
+        // Valid maximum RFC 2181 SOA TTL (0x7fff_ffff) still negatively caches normally.
+        let (addr, count, task) = spawn_counting_udp_dns(|q, _| {
+            build_custom_dns_response(q, 3, false, &[], Some((0x7fff_ffff, 0x7fff_ffff)))
+        })
+        .await;
+        let cfg = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            cache_negative_ttl_secs: 30,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&cfg).unwrap().connection();
+        assert_eq!(
+            resolver
+                .lookup("max-valid-neg.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            resolver
+                .lookup("max-valid-neg.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        task.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn positive_cache_zero_ttl_control_requeries_upstream() {
+        assert_requeries_and_recovers("zero-ttl.test", |q| {
+            build_custom_dns_response(q, 0, false, &[(1, 0, &[192, 0, 2, 1])], None)
+        })
+        .await;
     }
 }

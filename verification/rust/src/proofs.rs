@@ -2644,6 +2644,7 @@ fn udp_bind_context_table_invariants() {
     );
 }
 
+#[allow(dead_code)]
 #[path = "../../../src/tunnel/resolver/cache_core.rs"]
 mod dns_cache_core;
 
@@ -2716,38 +2717,115 @@ impl dns_cache_core::CacheIndex<u8> for FixedCacheIndex2 {
 }
 
 #[kani::proof]
+#[kani::unwind(12)]
 fn dns_cache_ttl_clamping_and_zero_bypass() {
-    use dns_cache_core::{effective_negative_ttl_secs, effective_positive_ttl_secs};
+    use dns_cache_core::{
+        HttpAge, apply_http_age_to_ttl, effective_negative_ttl_secs, effective_positive_ttl_secs,
+        merge_http_age_header, normalize_ttl_secs, parse_http_age_value,
+    };
 
     let has_ttl: bool = kani::any();
     let raw_ttl: u32 = kani::any();
     let wire_ttl = has_ttl.then_some(raw_ttl);
     let max_ttl: u64 = kani::any();
 
+    // RFC 2181 §8: high-bit TTL normalizes to 0; low 31 bits are preserved.
+    let norm_ttl = normalize_ttl_secs(raw_ttl);
+    if (raw_ttl & 0x8000_0000) != 0 {
+        assert_eq!(norm_ttl, 0);
+    } else {
+        assert_eq!(norm_ttl, raw_ttl);
+    }
+
+    // Both positive and negative TTL clamping treat missing, zero, and high-bit
+    // TTLs as non-cacheable (no fallback to max_ttl when SOA/TTL is absent).
     let pos = effective_positive_ttl_secs(wire_ttl, max_ttl);
+    let neg = effective_negative_ttl_secs(wire_ttl, max_ttl);
+    assert_eq!(pos, neg);
     match (wire_ttl, max_ttl) {
-        (None, _) | (Some(0), _) | (_, 0) => {
+        (None, _) | (_, 0) => {
             assert!(pos.is_none());
+            assert!(neg.is_none());
         }
         (Some(ttl), cap) => {
-            let eff = pos.expect("positive ttl must cache");
-            assert!(eff >= 1 && eff <= cap && eff <= u64::from(ttl));
-            assert_eq!(eff, u64::from(ttl).min(cap));
+            let norm = normalize_ttl_secs(ttl);
+            if norm == 0 {
+                assert!(pos.is_none());
+                assert!(neg.is_none());
+            } else {
+                let eff = pos.expect("valid nonzero ttl must cache");
+                assert!(eff >= 1 && eff <= cap && eff <= u64::from(norm));
+                assert_eq!(eff, u64::from(norm).min(cap));
+            }
         }
     }
 
-    let neg = effective_negative_ttl_secs(wire_ttl, max_ttl);
-    match (wire_ttl, max_ttl) {
-        (_, 0) | (Some(0), _) => {
-            assert!(neg.is_none());
-        }
-        (None, cap) => assert_eq!(neg, Some(cap)),
-        (Some(ttl), cap) => {
-            let eff = neg.expect("nonzero negative ttl must cache");
-            assert!(eff >= 1 && eff <= cap && eff <= u64::from(ttl));
-            assert_eq!(eff, u64::from(ttl).min(cap));
+    // RFC 8484 §5.1: apply DoH HTTP Age via saturating subtraction after RFC 2181
+    // normalization and strictly before local ceiling clamping.
+    let age_is_valid: bool = kani::any();
+    let age_secs: u32 = kani::any();
+    let age = if age_is_valid {
+        HttpAge::Seconds(age_secs)
+    } else {
+        HttpAge::Invalid
+    };
+    let aged = apply_http_age_to_ttl(wire_ttl, age);
+    let aged_pos = effective_positive_ttl_secs(aged, max_ttl);
+    let aged_neg = effective_negative_ttl_secs(aged, max_ttl);
+    assert_eq!(aged_pos, aged_neg);
+    if !has_ttl || !age_is_valid {
+        assert!(aged.is_none());
+        assert!(aged_pos.is_none());
+        assert!(aged_neg.is_none());
+    } else {
+        let remaining = norm_ttl.saturating_sub(age_secs);
+        assert_eq!(aged, Some(remaining));
+        if max_ttl == 0 || remaining == 0 {
+            assert!(aged_pos.is_none());
+        } else {
+            assert_eq!(aged_pos, Some(u64::from(remaining).min(max_ttl)));
         }
     }
+
+    // Concrete ordering witness: TTL=600, Age=250, cap=300 => 300; TTL=60, Age=60 => None.
+    assert_eq!(
+        effective_positive_ttl_secs(apply_http_age_to_ttl(Some(600), HttpAge::Seconds(250)), 300),
+        Some(300)
+    );
+    assert_eq!(
+        effective_negative_ttl_secs(apply_http_age_to_ttl(Some(60), HttpAge::Seconds(60)), 300),
+        None
+    );
+
+    // Duplicate or non-UTF-8 Age headers fail closed to HttpAge::Invalid.
+    assert_eq!(
+        merge_http_age_header(Some(HttpAge::Seconds(1)), Some("2")),
+        Some(HttpAge::Invalid)
+    );
+    assert_eq!(merge_http_age_header(None, None), Some(HttpAge::Invalid));
+
+    // Bounded symbolic ASCII parsing (0..=3 bytes) plus u32 overflow boundaries.
+    let buf: [u8; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    for &b in &buf[..len] {
+        kani::assume(b.is_ascii());
+    }
+    if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+        let parsed = parse_http_age_value(text);
+        let trimmed = text.trim_matches(|c| c == ' ' || c == '\t');
+        let all_digits = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+        if !all_digits {
+            assert_eq!(parsed, HttpAge::Invalid);
+        } else {
+            assert!(matches!(parsed, HttpAge::Seconds(v) if v <= 999));
+        }
+    }
+    assert_eq!(
+        parse_http_age_value("4294967295"),
+        HttpAge::Seconds(u32::MAX)
+    );
+    assert_eq!(parse_http_age_value("4294967296"), HttpAge::Invalid);
 }
 
 struct FixedSlotStore2<T> {

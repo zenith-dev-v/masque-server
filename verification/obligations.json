@@ -905,7 +905,7 @@
     },
     {
       "id": "dns.wire-codec",
-      "source": "RFC 1035 and RFC 6891",
+      "source": "RFC 1035, RFC 2181 §8, RFC 2308 §2.2/§5, and RFC 6891",
       "strength": "MUST",
       "role": "resolver",
       "transport": [
@@ -913,7 +913,7 @@
         "HTTP/3"
       ],
       "precondition": "An upstream DNS response arrives for an encoded query.",
-      "outcome": "Enforce exact ID, QR flag, question match, bounded compression pointer traversal, acyclic bounded CNAME chains, fail-closed snapshot limits, and EDNS0 query framing.",
+      "outcome": "Enforce exact ID, QR flag, question match, bounded compression pointer traversal, acyclic bounded CNAME chains, fail-closed snapshot limits, EDNS0 query framing, RFC 2181 §8 high-bit TTL zeroing before any minimum calculation, and RFC 2308 §2.2/§5 SOA-required negative TTL extraction.",
       "owner": "DNS wire codec",
       "implementation": "crates/masque-wire/src/dns.rs",
       "tests": [
@@ -922,7 +922,8 @@
         "rejects_compression_loops_and_cname_cycles",
         "handles_tc_bit_errors_and_validation_failures",
         "rejects_answer_snapshot_exceeding_address_or_rr_limits",
-        "extracts_rfc2308_soa_negative_ttl_for_nxdomain_and_nodata"
+        "extracts_rfc2308_soa_negative_ttl_for_nxdomain_and_nodata",
+        "normalizes_rfc2181_high_bit_ttls_before_min_for_all_record_types"
       ],
       "evidence": [
         "production_dns_header_validation",
@@ -932,7 +933,7 @@
         "production_dns_cname_chain_bounds",
         "production_dns_soa_negative_ttl"
       ],
-      "scope": "Kani exhausts 0-12 byte headers, single-label A/AAAA query-to-question round-trips with 0-17 byte RDATA bounds, 0-4 byte wire name/pointer tails under bounded compression jumps, 0-4 record snapshot completeness limits, 0-3 edge CNAME graph bounds, and minimal-packet RFC 2308 negative TTL extraction (concrete nscount 0 and 1, symbolic rr_ttl, minimum, rtype, rclass, rdlen, truncation length <= 33, plus IN CNAME answer TTL folding with truncated/absent SOA). Production tests check compressed answers, CNAME+SOA NXDOMAIN folding, and the 64-address / 256-RR thresholds end-to-end."
+      "scope": "Kani exhausts 0-12 byte headers, single-label A/AAAA query-to-question round-trips with 0-17 byte RDATA bounds, 0-4 byte wire name/pointer tails under bounded compression jumps, 0-4 record snapshot completeness limits, 0-3 edge CNAME graph bounds, RFC 2181 §8 normalize_dns_ttl high-bit zeroing, combine_negative_ttl SOA-gating, and minimal-packet RFC 2308 negative TTL extraction (concrete nscount 0 and 1, symbolic rr_ttl, minimum, rtype, rclass, rdlen, truncation length <= 33, plus IN CNAME answer TTL tightening only when a valid SOA is present). Production tests check compressed answers, missing/malformed SOA, NS referrals, orphan CNAMEs, high-bit TTL boundaries (0, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff) across A/AAAA/CNAME/SOA, and the 64-address / 256-RR thresholds end-to-end."
     },
     {
       "id": "dns.ip-strategy",
@@ -1086,7 +1087,7 @@
     },
     {
       "id": "dns.cache",
-      "source": "RFC 1035 §3.2.1, RFC 2308 §5, and project DNS cache bounds",
+      "source": "RFC 1035 §3.2.1, RFC 2181 §8, RFC 2308 §2.2/§5, RFC 8484 §5.1, and project DNS cache bounds",
       "strength": "MUST",
       "role": "resolver",
       "transport": [
@@ -1094,7 +1095,7 @@
         "HTTP/3"
       ],
       "precondition": "Async DNS resolution runs with cache_max_entries > 0 across one or more listeners.",
-      "outcome": "Clamp positive entries to min(wire_ttl, cache_max_ttl_secs) and negative (NXDOMAIN/NODATA) entries to min(soa_ttl, cache_negative_ttl_secs); never cache zero-TTL answers, SERVFAIL, timeouts, truncation, or TooManyRecords; coalesce concurrent misses with cancel-safe leader replacement; bound LRU storage to cache_max_entries; enforce listener and account policies per caller after lookup.",
+      "outcome": "Normalize wire TTLs per RFC 2181 §8 (high bit -> 0) before min/Age calculation; subtract valid HTTP Age from DoH responses (both HTTP/2 and HTTP/1.1) before local ceiling clamping while skipping cache on invalid/overflow/duplicate Age headers; clamp positive entries to min(remaining_ttl, cache_max_ttl_secs) and negative (NXDOMAIN/NODATA with valid SOA only) entries to min(remaining_soa_ttl, cache_negative_ttl_secs); never cache missing/malformed SOA, NS referrals, orphan CNAMEs, zero/high-bit/expired TTLs, SERVFAIL, timeouts, truncation, or TooManyRecords; coalesce concurrent misses with cancel-safe leader replacement; bound LRU storage to cache_max_entries; enforce listener and account policies per caller after lookup.",
       "owner": "resolver",
       "implementation": "src/tunnel/resolver/cache.rs",
       "tests": [
@@ -1102,6 +1103,15 @@
         "zero_ttl_positive_and_negative_answers_bypass_cache",
         "zero_ttl_response_invalidates_preexisting_cached_entry",
         "negative_cache_covers_nxdomain_and_nodata_and_respects_disable",
+        "negative_cache_skips_nxdomain_without_soa_and_recovers",
+        "negative_cache_skips_malformed_soa_and_recovers",
+        "negative_cache_skips_ns_referral_without_soa_and_recovers",
+        "negative_cache_skips_orphan_cname_without_soa_and_recovers",
+        "positive_cache_treats_high_bit_rr_ttl_as_zero_and_recovers",
+        "negative_cache_treats_high_bit_soa_ttl_as_zero_and_recovers",
+        "positive_cache_zero_ttl_control_requeries_upstream",
+        "doh_age_parsing_and_clamping_order_follow_rfc8484",
+        "doh_h2_and_h1_subtract_http_age_for_positive_and_negative_cache",
         "errors_and_incomplete_snapshots_are_never_cached",
         "cache_disabled_and_lru_eviction_honor_bounds",
         "in_flight_coalescing_handles_leader_cancel_and_warm_cache_bypasses_permits",
@@ -1123,7 +1133,7 @@
         "verification/models/Authorization.spthy",
         "verification/rust/tests/concurrency.rs"
       ],
-      "scope": "Lean 4 proves 15 unbounded theorems over TTL clamping, RFC 2308 CNAME+SOA folding, arbitrary-trace LRU well-formedness, expiry, zero-TTL invalidation, tail eviction, and dual-stack fast-path fail-closed gating. Kani exhausts effective_positive_ttl_secs, effective_negative_ttl_secs, and resolve_cached_dual_stack against combine_dual_stack_decision, checks LruTable structural invariants, and proves lockstep equivalence to a 2-slot reference oracle over max_entries in 0..=2 with 3 symbolic insert/get/remove operations over zero-heap fixed storage and u8 timestamps. Loom checks 5 single-lock CoalesceCache schedules (single-flight publication, leader cancellation/re-election, zero-TTL invalidation, error propagation, and in_flight cap/follower drop). Z3 checks TTL clamping, capacity conservation, dual-stack in-flight bounds, and CNAME+SOA TTL arithmetic. Tamarin proves per-caller policy preservation on cache hits (with AST anchor on ResolvedTarget::from_snapshot). Tokio tests cover watch-based wakeups without lost notifications, expiry, zero-TTL invalidation, negative caching, fail-closed partial snapshots, LRU eviction, leader cancellation, and permit bypass; H2+H3 integration verifies cross-transport reuse with per-caller ACL checks."
+      "scope": "Lean 4 proves 21 unbounded theorems over RFC 2181 §8 high-bit TTL zeroing, RFC 8484 §5.1 DoH HTTP Age subtraction before ceiling clamping (including invalid/expired bypass and the 600/250/300 and 60/60/300 witnesses), RFC 2308 §2.2/§5 SOA-gated negative TTL folding, arbitrary-trace LRU well-formedness, expiry, zero-TTL invalidation, tail eviction, and dual-stack fast-path fail-closed gating. Kani exhausts normalize_ttl_secs, apply_http_age_to_ttl, merge_http_age_header, bounded parse_http_age_value (0..=3 ASCII bytes plus u32 overflow boundaries), effective_positive_ttl_secs, effective_negative_ttl_secs (rejecting None), and resolve_cached_dual_stack against combine_dual_stack_decision, checks LruTable structural invariants, and proves lockstep equivalence to a 2-slot reference oracle over max_entries in 0..=2 with 3 symbolic insert/get/remove operations over zero-heap fixed storage and u8 timestamps. Loom checks 5 single-lock CoalesceCache schedules (single-flight publication, leader cancellation/re-election, zero-TTL invalidation, error propagation, and in_flight cap/follower drop). Z3 checks TTL normalization, Age subtraction, SOA-gated negative caching, capacity conservation, dual-stack in-flight bounds, and CNAME+SOA TTL arithmetic. Tamarin proves per-caller policy preservation on cache hits (with AST anchor on ResolvedTarget::from_snapshot). Tokio tests cover live H2/H1 DoH Age subtraction (absent, <, =, >, invalid, overflow, duplicate, and TTL=600/Age=250/cap=300 clamping order), recovery after missing/malformed SOA, NS referrals, orphan CNAMEs, high-bit RR/SOA TTLs, watch-based wakeups, expiry, zero-TTL invalidation, negative caching, fail-closed partial snapshots, LRU eviction, leader cancellation, and permit bypass; H2+H3 integration verifies cross-transport reuse with per-caller ACL checks."
     },
     {
       "id": "udp.bind.protocol",
