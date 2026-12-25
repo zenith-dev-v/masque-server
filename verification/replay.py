@@ -41,7 +41,7 @@ def require(output, pattern):
 def z3():
     require(run("z3", "-version"), r"^Z3 version 5\.4\.1\b")
     properties = []
-    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 9), ("timeouts.smt2", 3)]:
+    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 11), ("timeouts.smt2", 3)]:
         if run("z3", str(MODELS / file)).splitlines() != ["sat", "unsat"] * pairs:
             raise RuntimeError(f"{file}: expected satisfiable domains and unsatisfiable negations")
         properties.append({"file": file, "sat_unsat_pairs": pairs})
@@ -91,6 +91,10 @@ KANI_GROUPS = {
         "production_icmp_error_embedded", "production_ip_control_limits", "production_uri_hex_digit",
         "production_dns_header_validation", "production_dns_query_and_answer_roundtrip", "production_dns_name_pointer_bounds",
         "production_dns_snapshot_completeness", "production_dns_cname_chain_bounds",
+        "production_dns_soa_negative_ttl",
+        "production_capsule_decoder_split_and_compaction",
+        "production_capsule_decoder_rejects_oversize_header",
+        "production_datagram_capsules_full_split",
         "production_internet_checksum_chunk_invariance", "production_icmp_ptb_plan_safety",
         "production_icmp_v6_error_and_redirect_suppression", "production_icmp_ptb_encode_never_panics",
         "production_icmp_ptb_encode_and_no_loop",
@@ -105,6 +109,10 @@ KANI_GROUPS = {
                           "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
                           "dns_dual_stack_snapshot_completeness", "dns_udp_tcp_fallback_preserves_truncation",
                           "dns_permit_lifecycle", "account_protocol_and_revocation_monotonicity",
+                          "dns_cache_ttl_clamping_and_zero_bypass",
+                          "dns_cache_lru_bounds_and_expiry",
+                          "dns_cache_lru_matches_reference_oracle",
+                          "dns_cache_fast_path_and_dual_stack_consistency",
                           "account_revocation_epoch_monotonicity",
                           "account_port_and_cidr_narrowing",
                           "account_connect_ip_bidirectional_policy_monotonicity",

@@ -1227,25 +1227,63 @@ impl Shard {
     /// Retain the remainder with its permits if several batches were ready.
     pub(super) fn handle_forwarded_tun(
         &mut self,
-        mut batch: ForwardedTunBatch,
+        batch: ForwardedTunBatch,
         tun_send: &mut TunSendBatch,
     ) -> Option<ForwardedTunBatch> {
         let now = Instant::now();
-        let mut remaining = MAX_TUN_RECV_BATCH;
-        loop {
-            let count = remaining.min(batch.packets.len());
-            for (owner, packet) in batch.packets.by_ref().take(count) {
-                self.relay_local_tun_packet(owner, TunPacket::Forwarded(packet), now, tun_send);
-            }
-            remaining -= count;
-            if batch.packets.len() != 0 {
-                return Some(batch);
-            }
-            if remaining == 0 {
-                return None;
-            }
-            batch = self.tun_rx.try_recv().ok()?;
-        }
+        let tun_rx = &mut self.tun_rx;
+        let connections = &mut self.connections;
+        let dirty = &mut self.dirty;
+        let metrics = &self.metrics;
+        let shared = &self.shared;
+        let config = &self.config;
+        let max_datagram_size = self.max_datagram_size;
+        super::tun_dispatch::drain_forwarded_batches(
+            batch,
+            MAX_TUN_RECV_BATCH,
+            || tun_rx.try_recv().ok(),
+            |(owner, packet)| {
+                let mtu_policy =
+                    super::shard_tunnels::Ipv6MtuPolicy::from_config(config, max_datagram_size);
+                match relay_tun_packet_to_connection(
+                    connections,
+                    dirty,
+                    metrics,
+                    config.ip_proxy.tun_mtu,
+                    mtu_policy,
+                    owner,
+                    TunPacket::Forwarded(packet),
+                    now,
+                ) {
+                    TunRelayOutcome::None => {}
+                    TunRelayOutcome::SendPtb(ptb) => {
+                        if let Some(tun) = &shared.tun {
+                            if tun_send.is_full() {
+                                flush_tun_send_nonblocking(tun, tun_send, metrics);
+                            }
+                            tun_send.push(&ptb);
+                            metrics.record_icmp_ptb_to_tun(1);
+                        }
+                    }
+                    TunRelayOutcome::AbortIpv6Mtu => {
+                        if let Some(client) = connections.get_mut(&owner.conn_id) {
+                            warn!(
+                                stream_id = owner.stream_id,
+                                "aborting IPv6 CONNECT-IP tunnel during TUN relay: native QUIC DATAGRAM MTU below 1280"
+                            );
+                            Self::abort_ip_tunnel(
+                                shared,
+                                client,
+                                owner.stream_id,
+                                owner.conn_id,
+                                quiche::h3::WireErrorCode::ConnectError,
+                            );
+                            dirty.mark(owner.conn_id);
+                        }
+                    }
+                }
+            },
+        )
     }
 
     fn relay_local_tun_packet(

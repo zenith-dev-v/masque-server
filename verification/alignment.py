@@ -82,6 +82,12 @@ GUARDS = {
                           "Session(conn,'complete') ] --[ Dispatch"),
     "active_retry": ("src/server/tls/ech.rs", "install", "std::iter::once((&self.active, 1)).chain(self.previous.iter().map(|bundle| (bundle, 0)))",
                      "!ActiveEch(ctx,key) ] --[ RetryConfig"),
+    "no_resurrection_after_restore": ("src/auth.rs", "rebind_epochs", "next_revocation_epoch(prev.map(BasicAccount::revocation_epoch), prev.is_some_and(|prev| prev.policy.enabled), incoming.policy.enabled, unchanged, reload_epoch,)",
+                                      "Fr(~new_ep) ] --[ AccountRestored(acct,old_ep,~new_ep)"),
+    "retry_net_binding": ("src/server/retry.rs", "validate_at", "retry::validated_cid(body, source, local, now, self.ttl.as_secs())",
+                          "In(senc(<source,listener,cid>,k))"),
+    "dns_cache_preserves_caller_policy": ("src/tunnel/target.rs", "from_snapshot", "!unique.iter().all(|address| { !address.ip().to_canonical().is_unspecified() && policy.is_allowed(address.ip()) })",
+                                          "!CallerPolicy(caller,ip)"),
 }
 
 

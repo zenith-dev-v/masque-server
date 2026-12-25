@@ -152,6 +152,9 @@ ip_strategy = "ipv6_first"
 query_timeout_secs = 3
 max_concurrent_lookups = 128
 use_hosts_file = true
+cache_max_entries = 4096
+cache_max_ttl_secs = 300
+cache_negative_ttl_secs = 30
 # ca_cert_path = "/etc/masque/certs/dns-ca.crt"
 upstreams = []
 ```
@@ -163,6 +166,9 @@ upstreams = []
 | `query_timeout_secs` | Per-upstream query timeout in seconds (`1..=30`, default `3`) |
 | `max_concurrent_lookups` | Global concurrent lookup cap (`1..=4096`, default `128`); each connection still retains an 8-lookup budget |
 | `use_hosts_file` | Consult `/etc/hosts` before querying network upstreams in `async` mode (default `true`) |
+| `cache_max_entries` | Bounded shared `(name, qtype)` LRU cache entries across all listeners in `async` mode (`0..=65536`, default `4096`; `0` disables caching) |
+| `cache_max_ttl_secs` | Upper bound in seconds for positive cached answers (`1..=86400`, default `300`); wire `TTL=0` answers always bypass caching |
+| `cache_negative_ttl_secs` | Upper bound in seconds for negative (`NXDOMAIN` / `NODATA`) cached answers (`0..=300`, default `30`; `0` disables negative caching; explicit SOA `TTL=0` bypasses caching) |
 | `ca_cert_path` | Optional PEM CA file used alongside or instead of system roots for `tls://`, `https://`, and `quic://` upstreams (`async` mode only) |
 | `upstreams` | Ordered failover list (up to `16`). When empty in `async` mode, reads `/etc/resolv.conf` nameservers, search domains, and `ndots` |
 

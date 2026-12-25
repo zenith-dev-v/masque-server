@@ -225,8 +225,11 @@ Hostname resolution and target socket creation never run on an HTTP/3 shard.
 Target lookups share a configurable global budget (128 jobs by default) across
 HTTP/2 and HTTP/3 and an eight-job budget per connection, shared by TCP and
 UDP. In the default `async` mode, queries run over cancel-safe async UDP/TCP/DoT/DoH/DoQ
-transports and release permits immediately upon cancellation or timeout; in
-`system` mode, queued and running blocking `getaddrinfo` calls consume permits
+transports and release permits immediately upon cancellation or timeout; a bounded
+process-wide LRU cache (`dns.cache_max_entries`, clamped by `dns.cache_max_ttl_secs`
+and `dns.cache_negative_ttl_secs`) serves warm positive and negative entries without
+taking upstream permits and coalesces concurrent misses with replaceable leaders.
+In `system` mode, queued and running blocking `getaddrinfo` calls consume permits
 until the OS call ends. Waiting for capacity uses the target setup deadline;
 IP literals bypass the resolver entirely.
 CONNECT-UDP keeps a cancellable pending entry while an asynchronous task

@@ -110,7 +110,12 @@ DNS names are resolved once under a bounded setup deadline. The complete
 snapshot must pass CIDR policy, and socket setup consumes that same snapshot
 rather than looking the name up again. This closes the policy/connect gap an
 attacker-controlled short-TTL name could otherwise use for DNS rebinding.
-Mixed allowed and denied answers fail closed.
+Mixed allowed and denied answers fail closed. In `async` mode, validated
+positive and negative (`NXDOMAIN` / `NODATA`) records share a bounded LRU cache
+clamped by `dns.cache_max_ttl_secs` / `dns.cache_negative_ttl_secs` with
+in-flight coalescing; zero-TTL answers and errors (`SERVFAIL`, timeout,
+truncation, `TooManyRecords`) are never cached, and every caller still checks
+its own listener and account target policy against the returned snapshot.
 
 IPv4-mapped IPv6 targets (for example `::ffff:127.0.0.1`) are checked as their
 IPv4 address, so IPv6 allow rules cannot bypass IPv4 deny rules. Explicit

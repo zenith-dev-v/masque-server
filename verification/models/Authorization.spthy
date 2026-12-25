@@ -1,6 +1,8 @@
 theory Authorization
 begin
 
+builtins: symmetric-encryption
+
 /* A symbolic token minted for a source/listener/CID tuple is reusable.
    The listener-derived Initial registry slot is linear while reserved. */
 rule Request:
@@ -67,6 +69,61 @@ rule AcceptPreviousEch:
   [ Epoch(ctx,cert,key), Previous(ctx,old) ] --[ GraceKey(ctx,old) ]->
   [ Epoch(ctx,cert,key), Previous(ctx,old) ]
 
+/* Monotonic per-account revocation epoch across disable/remove-then-restore
+   reloads: restoring an account stamps a fresh epoch so sessions authorized
+   under the revoked epoch cannot be re-authorized. */
+rule AccountInit:
+  [ Fr(~acct), Fr(~ep0) ] --[ EpochInit(~acct,~ep0) ]->
+  [ !AccountEpoch(~acct,~ep0), CanRevoke(~acct,~ep0) ]
+
+rule SessionOpenInitial:
+  [ !AccountEpoch(acct,ep), Fr(~sess) ] --[ SessionStart(~sess,acct,ep) ]->
+  [ LiveSess(~sess,acct,ep) ]
+
+rule RevokeAccount:
+  [ CanRevoke(acct,ep) ] --[ AccountRevoked(acct,ep) ]->
+  [ Revoked(acct,ep) ]
+
+rule RestoreAccount:
+  [ Revoked(acct,old_ep), Fr(~new_ep) ] --[ AccountRestored(acct,old_ep,~new_ep) ]->
+  [ !RestoredEpoch(acct,~new_ep) ]
+
+rule SessionOpenRestored:
+  [ !RestoredEpoch(acct,ep), Fr(~sess) ] --[ SessionStart(~sess,acct,ep) ]->
+  [ LiveSess(~sess,acct,ep) ]
+
+rule CheckAfterRestore:
+  [ !RestoredEpoch(acct,cur_ep), LiveSess(sess,acct,cur_ep) ]
+  --[ SessionAuthorizedAfterRestore(sess,acct,cur_ep) ]-> []
+
+/* Dolev-Yao public-network Retry token binding: the AEAD ciphertext carries
+   the source address, listener, and original CID under the server's secret key. */
+rule RetryKeyGen:
+  [ Fr(~k) ] --> [ !RetryKey(~k) ]
+
+rule RetryMintNet:
+  [ !RetryKey(k), In(source), Fr(~listener), Fr(~cid) ]
+  --[ NetMint(source,~listener,~cid) ]->
+  [ Out(senc(<source,~listener,~cid>,k)), !NetListener(~listener) ]
+
+rule RetryValidateNet:
+  [ !RetryKey(k), !NetListener(listener), In(source), In(senc(<source,listener,cid>,k)) ]
+  --[ NetValidate(source,listener,cid) ]-> []
+
+/* Shared DNS cache entries are never pre-authorized: each caller must satisfy
+   its own target policy on the returned snapshot before dialing. */
+rule DnsPolicyInit:
+  [ Fr(~caller), In(ip) ] --[ PolicyAllows(~caller,ip) ]->
+  [ !CallerPolicy(~caller,ip) ]
+
+rule DnsCachePopulate:
+  [ Fr(~name), In(ip) ] --[ CacheStored(~name,ip) ]->
+  [ !DnsCached(~name,ip) ]
+
+rule DnsCacheDial:
+  [ !DnsCached(name,ip), !CallerPolicy(caller,ip) ]
+  --[ DnsDialAllowed(caller,name,ip) ]-> []
+
 lemma tls_reachable: exists-trace
   "Ex c g #i #j #k. IssuedTicket(c,g)@i & Resumed(c,g)@j & Dispatch(c,'complete')@k"
 lemma tls_epoch: "All c g #i. Resumed(c,g)@i ==> Ex #j. IssuedTicket(c,g)@j & #j < #i"
@@ -84,4 +141,16 @@ lemma unique_live_slot: "All s t l c #i #j. Admit(s,l,c)@i & Admit(t,l,c)@j ==> 
 lemma release_reachable: exists-trace
   "Ex c g #i. Released(c,g)@i"
 lemma observed_before_release: "All c g #i. Released(c,g)@i ==> Ex #j. Observed(c,g)@j & #j < #i"
+lemma revocation_reachable: exists-trace
+  "Ex s1 s2 a e1 e2 #i #j #k #m. SessionStart(s1,a,e1)@i & AccountRevoked(a,e1)@j & AccountRestored(a,e1,e2)@k & SessionAuthorizedAfterRestore(s2,a,e2)@m & #i < #j & #j < #k & #k < #m"
+lemma no_resurrection_after_restore:
+  "All s a e #i #j. AccountRevoked(a,e)@i & SessionAuthorizedAfterRestore(s,a,e)@j ==> F"
+lemma retry_net_reachable: exists-trace
+  "Ex s l c #i #j. NetMint(s,l,c)@i & NetValidate(s,l,c)@j & #i < #j"
+lemma retry_net_binding:
+  "All s l c #i. NetValidate(s,l,c)@i ==> Ex #j. NetMint(s,l,c)@j & #j < #i"
+lemma dns_cache_dial_reachable: exists-trace
+  "Ex c n ip #i #j #k. PolicyAllows(c,ip)@i & CacheStored(n,ip)@j & DnsDialAllowed(c,n,ip)@k & #i < #k & #j < #k"
+lemma dns_cache_preserves_caller_policy:
+  "All c n ip #i. DnsDialAllowed(c,n,ip)@i ==> Ex #j. PolicyAllows(c,ip)@j & #j < #i"
 end

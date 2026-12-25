@@ -692,6 +692,12 @@ pub struct DnsSection {
     pub query_timeout_secs: u64,
     pub max_concurrent_lookups: usize,
     pub use_hosts_file: bool,
+    /// Maximum cached `(name, qtype)` entries shared across all listeners (`0` disables caching).
+    pub cache_max_entries: usize,
+    /// Upper bound in seconds for positive cached answers (`1..=86400`).
+    pub cache_max_ttl_secs: u64,
+    /// Upper bound in seconds for negative (`NXDOMAIN` / NODATA) cached answers (`0` disables).
+    pub cache_negative_ttl_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<PathBuf>,
     #[serde(default)]
@@ -706,6 +712,9 @@ impl Default for DnsSection {
             query_timeout_secs: 3,
             max_concurrent_lookups: 128,
             use_hosts_file: true,
+            cache_max_entries: 4096,
+            cache_max_ttl_secs: 300,
+            cache_negative_ttl_secs: 30,
             ca_cert_path: None,
             upstreams: Vec::new(),
         }

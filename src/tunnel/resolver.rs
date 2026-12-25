@@ -13,10 +13,18 @@ use crate::config::{
 };
 use crate::dns::{RecordType, normalize_dns_name};
 
+mod cache;
+mod cache_core;
+mod coalesce;
 mod strategy;
 mod system_files;
 mod transport;
 
+use self::cache::{CacheKey, CacheValue, InFlightOutcome, SharedDnsCache};
+use self::cache_core::{
+    CacheFamilyOrder, CachedDualStackDecision, CachedFamilyState, resolve_cached_dual_stack,
+};
+use self::coalesce::LookupDecision;
 use self::strategy::{
     DualStackDecision, DualStackFamily, ExchangeAttemptOutcome, FailoverExhausted, FailoverState,
     FailoverStep, IpFamilyOrder, LookupMode, LookupOutcome, PermitReleaseTiming,
@@ -46,6 +54,7 @@ enum ResolverEngine {
         ndots: usize,
         custom_upstreams: bool,
         upstreams: Vec<UpstreamTransport>,
+        cache: Option<Arc<SharedDnsCache>>,
     },
 }
 
@@ -111,6 +120,16 @@ impl ResolverBudget {
                     )?);
                 }
 
+                let cache = (dns.cache_max_entries > 0).then(|| {
+                    let max_in_flight = dns.max_concurrent_lookups.saturating_mul(2).max(64);
+                    Arc::new(SharedDnsCache::new(
+                        dns.cache_max_entries,
+                        dns.cache_max_ttl_secs,
+                        dns.cache_negative_ttl_secs,
+                        max_in_flight,
+                    ))
+                });
+
                 ResolverEngine::Async {
                     ip_strategy: dns.ip_strategy,
                     query_timeout,
@@ -120,6 +139,7 @@ impl ResolverBudget {
                     ndots,
                     custom_upstreams,
                     upstreams,
+                    cache,
                 }
             }
         };
@@ -177,7 +197,39 @@ impl TargetResolver {
                 ndots,
                 custom_upstreams,
                 upstreams,
+                cache,
             } => {
+                if *use_hosts_file && let Some(host_ips) = hosts.lookup(&host) {
+                    let filtered = apply_strategy_preserving_unspecified(host_ips, *ip_strategy);
+                    if filtered.is_empty() {
+                        return Err(io::Error::new(
+                            ErrorKind::NotFound,
+                            "no matching address family in hosts table",
+                        ));
+                    }
+                    return Ok(filtered
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect());
+                }
+
+                let candidates = candidate_names(&host, search, *ndots, *custom_upstreams)?;
+                if let Some(cache) = cache.as_ref()
+                    && let Some(cached) = try_resolve_candidates_from_cache(
+                        &candidates,
+                        *ip_strategy,
+                        cache,
+                        tokio::time::Instant::now(),
+                    )
+                {
+                    return cached.map(|addresses| {
+                        addresses
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect()
+                    });
+                }
+
                 let permits = ResolverPermitGuard::acquire(
                     Arc::clone(&self.local),
                     Arc::clone(&self.global),
@@ -186,28 +238,18 @@ impl TargetResolver {
                 .await;
 
                 let result = async {
-                    if *use_hosts_file && let Some(host_ips) = hosts.lookup(&host) {
-                        let filtered =
-                            apply_strategy_preserving_unspecified(host_ips, *ip_strategy);
-                        if filtered.is_empty() {
-                            return Err(io::Error::new(
-                                ErrorKind::NotFound,
-                                "no matching address family in hosts table",
-                            ));
-                        }
-                        return Ok(filtered
-                            .into_iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect());
-                    }
-
-                    let candidates = candidate_names(&host, search, *ndots, *custom_upstreams)?;
                     let mut saw_authoritative_empty = false;
                     let mut last_error: Option<io::Error> = None;
 
                     for candidate in candidates {
-                        match query_candidate(&candidate, *ip_strategy, upstreams, *query_timeout)
-                            .await
+                        match query_candidate_cached(
+                            cache.as_ref(),
+                            &candidate,
+                            *ip_strategy,
+                            upstreams,
+                            *query_timeout,
+                        )
+                        .await
                         {
                             Ok(addresses) if !addresses.is_empty() => {
                                 return Ok(addresses
@@ -354,11 +396,103 @@ fn candidate_names(
 }
 
 enum FailoverOutcome {
-    Addresses(Vec<IpAddr>),
-    NxDomain,
+    Addresses {
+        addresses: Vec<IpAddr>,
+        min_ttl: Option<u32>,
+    },
+    NxDomain {
+        min_ttl: Option<u32>,
+    },
 }
 
-async fn query_candidate(
+fn cache_family_order(strategy: DnsIpStrategy) -> CacheFamilyOrder {
+    match strategy {
+        DnsIpStrategy::Ipv6First => CacheFamilyOrder::Ipv6First,
+        DnsIpStrategy::Ipv4First => CacheFamilyOrder::Ipv4First,
+        DnsIpStrategy::Ipv4Only => CacheFamilyOrder::Ipv4Only,
+        DnsIpStrategy::Ipv6Only => CacheFamilyOrder::Ipv6Only,
+    }
+}
+
+fn cache_family_state(entry: Option<&CacheValue>) -> CachedFamilyState {
+    match entry {
+        None => CachedFamilyState::Miss,
+        Some(CacheValue::Negative) => CachedFamilyState::Negative,
+        Some(CacheValue::Addresses(addrs)) if addrs.is_empty() => CachedFamilyState::Negative,
+        Some(CacheValue::Addresses(_)) => CachedFamilyState::Positive,
+    }
+}
+
+fn try_resolve_candidates_from_cache(
+    candidates: &[String],
+    ip_strategy: DnsIpStrategy,
+    cache: &SharedDnsCache,
+    now: tokio::time::Instant,
+) -> Option<io::Result<Vec<IpAddr>>> {
+    let order = cache_family_order(ip_strategy);
+    let mut saw_authoritative_empty = false;
+    for candidate in candidates {
+        let v4 = if matches!(order, CacheFamilyOrder::Ipv6Only) {
+            None
+        } else {
+            cache.get(candidate, RecordType::A, now)
+        };
+        let v6 = if matches!(order, CacheFamilyOrder::Ipv4Only) {
+            None
+        } else {
+            cache.get(candidate, RecordType::Aaaa, now)
+        };
+        let decision = resolve_cached_dual_stack(
+            order,
+            cache_family_state(v4.as_ref()),
+            cache_family_state(v6.as_ref()),
+        );
+        let addresses = match decision {
+            CachedDualStackDecision::CacheMiss => return None,
+            CachedDualStackDecision::AuthoritativeEmpty => Vec::new(),
+            CachedDualStackDecision::V4Only => match v4 {
+                Some(CacheValue::Addresses(addrs)) => addrs.to_vec(),
+                _ => Vec::new(),
+            },
+            CachedDualStackDecision::V6Only => match v6 {
+                Some(CacheValue::Addresses(addrs)) => addrs.to_vec(),
+                _ => Vec::new(),
+            },
+            CachedDualStackDecision::V4ThenV6 => match (v4, v6) {
+                (Some(a), Some(b)) => combine_cached_families(a, b),
+                _ => return None,
+            },
+            CachedDualStackDecision::V6ThenV4 => match (v6, v4) {
+                (Some(a), Some(b)) => combine_cached_families(a, b),
+                _ => return None,
+            },
+        };
+        if !addresses.is_empty() {
+            return Some(Ok(addresses));
+        }
+        saw_authoritative_empty = true;
+    }
+    saw_authoritative_empty.then(|| {
+        Err(io::Error::new(
+            ErrorKind::NotFound,
+            "DNS resolution returned no addresses",
+        ))
+    })
+}
+
+fn combine_cached_families(first: CacheValue, second: CacheValue) -> Vec<IpAddr> {
+    let mut combined = Vec::new();
+    if let CacheValue::Addresses(addrs) = first {
+        combined.extend_from_slice(&addrs);
+    }
+    if let CacheValue::Addresses(addrs) = second {
+        combined.extend_from_slice(&addrs);
+    }
+    dedup_ips(combined)
+}
+
+async fn query_candidate_cached(
+    cache: Option<&Arc<SharedDnsCache>>,
     host: &str,
     ip_strategy: DnsIpStrategy,
     upstreams: &[UpstreamTransport],
@@ -366,37 +500,135 @@ async fn query_candidate(
 ) -> Result<Vec<IpAddr>, ExchangeError> {
     match ip_strategy {
         DnsIpStrategy::Ipv4Only => {
-            match query_with_failover(host, RecordType::A, upstreams, query_timeout).await? {
-                FailoverOutcome::Addresses(addrs) => Ok(dedup_ips(addrs)),
-                FailoverOutcome::NxDomain => Ok(Vec::new()),
+            match query_qtype_cached(cache, host, RecordType::A, upstreams, query_timeout).await? {
+                FailoverOutcome::Addresses { addresses, .. } => Ok(dedup_ips(addresses)),
+                FailoverOutcome::NxDomain { .. } => Ok(Vec::new()),
             }
         }
         DnsIpStrategy::Ipv6Only => {
-            match query_with_failover(host, RecordType::Aaaa, upstreams, query_timeout).await? {
-                FailoverOutcome::Addresses(addrs) => Ok(dedup_ips(addrs)),
-                FailoverOutcome::NxDomain => Ok(Vec::new()),
+            match query_qtype_cached(cache, host, RecordType::Aaaa, upstreams, query_timeout)
+                .await?
+            {
+                FailoverOutcome::Addresses { addresses, .. } => Ok(dedup_ips(addresses)),
+                FailoverOutcome::NxDomain { .. } => Ok(Vec::new()),
             }
         }
         DnsIpStrategy::Ipv4First => {
             let (res_v4, res_v6) = tokio::join!(
-                query_with_failover(host, RecordType::A, upstreams, query_timeout),
-                query_with_failover(host, RecordType::Aaaa, upstreams, query_timeout),
+                query_qtype_cached(cache, host, RecordType::A, upstreams, query_timeout),
+                query_qtype_cached(cache, host, RecordType::Aaaa, upstreams, query_timeout),
             );
             combine_dual_stack(res_v4, res_v6)
         }
         DnsIpStrategy::Ipv6First => {
             let (res_v6, res_v4) = tokio::join!(
-                query_with_failover(host, RecordType::Aaaa, upstreams, query_timeout),
-                query_with_failover(host, RecordType::A, upstreams, query_timeout),
+                query_qtype_cached(cache, host, RecordType::Aaaa, upstreams, query_timeout),
+                query_qtype_cached(cache, host, RecordType::A, upstreams, query_timeout),
             );
             combine_dual_stack(res_v6, res_v4)
         }
     }
 }
 
+async fn query_qtype_cached(
+    cache: Option<&Arc<SharedDnsCache>>,
+    host: &str,
+    qtype: RecordType,
+    upstreams: &[UpstreamTransport],
+    query_timeout: Duration,
+) -> Result<FailoverOutcome, ExchangeError> {
+    let Some(cache) = cache else {
+        return query_with_failover(host, qtype, upstreams, query_timeout).await;
+    };
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let key = CacheKey {
+            name: host.to_owned(),
+            qtype,
+        };
+        match cache.lookup_or_join(key, now) {
+            LookupDecision::Hit(hit) => {
+                return Ok(match hit {
+                    CacheValue::Addresses(addrs) => FailoverOutcome::Addresses {
+                        addresses: addrs.to_vec(),
+                        min_ttl: None,
+                    },
+                    CacheValue::Negative => FailoverOutcome::NxDomain { min_ttl: None },
+                });
+            }
+            LookupDecision::Leader(guard) => {
+                let result = query_with_failover(host, qtype, upstreams, query_timeout).await;
+                let now = tokio::time::Instant::now();
+                match result {
+                    Ok(FailoverOutcome::Addresses { addresses, min_ttl }) => {
+                        let deduped = dedup_ips(addresses);
+                        if deduped.is_empty() {
+                            guard.complete_negative(min_ttl, now);
+                            return Ok(FailoverOutcome::NxDomain { min_ttl });
+                        }
+                        let shared: Arc<[IpAddr]> = Arc::from(deduped.clone());
+                        guard.complete_positive(shared, min_ttl, now);
+                        return Ok(FailoverOutcome::Addresses {
+                            addresses: deduped,
+                            min_ttl,
+                        });
+                    }
+                    Ok(FailoverOutcome::NxDomain { min_ttl }) => {
+                        guard.complete_negative(min_ttl, now);
+                        return Ok(FailoverOutcome::NxDomain { min_ttl });
+                    }
+                    Err(ExchangeError::SnapshotIncomplete(error)) => {
+                        let msg = error.to_string();
+                        guard.complete_error(InFlightOutcome::SnapshotIncomplete(msg), now);
+                        return Err(ExchangeError::SnapshotIncomplete(error));
+                    }
+                    Err(ExchangeError::Io(error)) if error.kind() == ErrorKind::TimedOut => {
+                        let msg = error.to_string();
+                        guard.complete_error(InFlightOutcome::TimedOut(msg), now);
+                        return Err(ExchangeError::Io(error));
+                    }
+                    Err(ExchangeError::Io(error)) => {
+                        let kind = error.kind();
+                        let msg = error.to_string();
+                        guard.complete_error(InFlightOutcome::IoError(kind, msg), now);
+                        return Err(ExchangeError::Io(error));
+                    }
+                }
+            }
+            LookupDecision::Follower(waiter) => match waiter.wait().await {
+                InFlightOutcome::LeaderCancelled => continue,
+                InFlightOutcome::Addresses(addrs) => {
+                    return Ok(FailoverOutcome::Addresses {
+                        addresses: addrs.to_vec(),
+                        min_ttl: None,
+                    });
+                }
+                InFlightOutcome::Negative => {
+                    return Ok(FailoverOutcome::NxDomain { min_ttl: None });
+                }
+                InFlightOutcome::SnapshotIncomplete(msg) => {
+                    return Err(ExchangeError::SnapshotIncomplete(io::Error::new(
+                        ErrorKind::InvalidData,
+                        msg,
+                    )));
+                }
+                InFlightOutcome::TimedOut(msg) => {
+                    return Err(ExchangeError::Io(io::Error::new(ErrorKind::TimedOut, msg)));
+                }
+                InFlightOutcome::IoError(kind, msg) => {
+                    return Err(ExchangeError::Io(io::Error::new(kind, msg)));
+                }
+            },
+        }
+    }
+}
+
 fn classify_dual_stack_family(result: &Result<FailoverOutcome, ExchangeError>) -> DualStackFamily {
     match result {
-        Ok(FailoverOutcome::Addresses(addrs)) if !addrs.is_empty() => DualStackFamily::Addresses,
+        Ok(FailoverOutcome::Addresses { addresses, .. }) if !addresses.is_empty() => {
+            DualStackFamily::Addresses
+        }
         Ok(_) => DualStackFamily::Empty,
         Err(ExchangeError::SnapshotIncomplete(_)) => DualStackFamily::SnapshotIncomplete,
         Err(ExchangeError::Io(error)) if error.kind() == ErrorKind::TimedOut => {
@@ -408,7 +640,7 @@ fn classify_dual_stack_family(result: &Result<FailoverOutcome, ExchangeError>) -
 
 fn extract_dual_stack_addresses(result: Result<FailoverOutcome, ExchangeError>) -> Vec<IpAddr> {
     match result {
-        Ok(FailoverOutcome::Addresses(addrs)) => dedup_ips(addrs),
+        Ok(FailoverOutcome::Addresses { addresses, .. }) => dedup_ips(addresses),
         _ => Vec::new(),
     }
 }
@@ -505,10 +737,19 @@ async fn query_with_failover(
         ) {
             FailoverStep::AcceptAddresses => {
                 if let Ok(Ok(response)) = result {
-                    return Ok(FailoverOutcome::Addresses(response.addresses));
+                    return Ok(FailoverOutcome::Addresses {
+                        addresses: response.addresses,
+                        min_ttl: response.min_ttl,
+                    });
                 }
             }
-            FailoverStep::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
+            FailoverStep::AcceptNxDomain => {
+                let min_ttl = match result {
+                    Ok(Ok(response)) => response.min_ttl,
+                    _ => None,
+                };
+                return Ok(FailoverOutcome::NxDomain { min_ttl });
+            }
             FailoverStep::FailSnapshotIncomplete => {
                 if let Ok(Err(error)) = result {
                     return Err(error);
@@ -533,10 +774,19 @@ async fn query_with_failover(
                     ) {
                         FailoverStep::AcceptAddresses => {
                             if let Ok(Ok(response)) = tcp_result {
-                                return Ok(FailoverOutcome::Addresses(response.addresses));
+                                return Ok(FailoverOutcome::Addresses {
+                                    addresses: response.addresses,
+                                    min_ttl: response.min_ttl,
+                                });
                             }
                         }
-                        FailoverStep::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
+                        FailoverStep::AcceptNxDomain => {
+                            let min_ttl = match tcp_result {
+                                Ok(Ok(response)) => response.min_ttl,
+                                _ => None,
+                            };
+                            return Ok(FailoverOutcome::NxDomain { min_ttl });
+                        }
                         FailoverStep::FailSnapshotIncomplete => {
                             if let Ok(Err(error)) = tcp_result {
                                 return Err(error);
@@ -1500,6 +1750,7 @@ mod tests {
                     ndots: 1,
                     custom_upstreams: true,
                     upstreams: vec![UpstreamTransport::Udp(udp_addr)],
+                    cache: None,
                 }),
             };
 
@@ -1975,5 +2226,548 @@ mod tests {
             apply_socket_addr_strategy_preserving_unspecified(&returned, DnsIpStrategy::Ipv6First);
         assert_eq!(ordered, vec![ll_scope1, v4]);
         assert!(matches!(ordered[0], SocketAddr::V6(v6) if v6.scope_id() == 1));
+    }
+
+    fn build_custom_dns_response(
+        query: &[u8],
+        rcode: u8,
+        truncated: bool,
+        answers: &[(u16, u32, &[u8])],
+        authority_soa: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let mut pos = 12usize;
+        while pos < query.len() && query[pos] != 0 {
+            pos += 1 + usize::from(query[pos]);
+        }
+        let question_end = pos + 5;
+        let flags = 0x8180_u16 | if truncated { 0x0200 } else { 0 } | u16::from(rcode);
+        let nscount = u16::from(authority_soa.is_some());
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&query[0..2]);
+        resp.extend_from_slice(&flags.to_be_bytes());
+        resp.extend_from_slice(&1_u16.to_be_bytes());
+        resp.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&nscount.to_be_bytes());
+        resp.extend_from_slice(&0_u16.to_be_bytes());
+        resp.extend_from_slice(&query[12..question_end]);
+        for &(rtype, ttl, rdata) in answers {
+            resp.extend_from_slice(&0xC00C_u16.to_be_bytes());
+            resp.extend_from_slice(&rtype.to_be_bytes());
+            resp.extend_from_slice(&1_u16.to_be_bytes());
+            resp.extend_from_slice(&ttl.to_be_bytes());
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(rdata);
+        }
+        if let Some((rr_ttl, minimum)) = authority_soa {
+            resp.push(0); // owner "."
+            resp.extend_from_slice(&6_u16.to_be_bytes()); // SOA
+            resp.extend_from_slice(&1_u16.to_be_bytes()); // IN
+            resp.extend_from_slice(&rr_ttl.to_be_bytes());
+            resp.extend_from_slice(&22_u16.to_be_bytes()); // rdlen
+            resp.extend_from_slice(&[0, 0]); // mname ".", rname "."
+            for value in [1_u32, 3600, 600, 86400, minimum] {
+                resp.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        resp
+    }
+
+    async fn spawn_counting_udp_dns<F>(handler: F) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)
+    where
+        F: Fn(&[u8], usize) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let task = tokio::spawn(async move {
+            let mut buf = [0_u8; 4096];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let resp = handler(&buf[..len], n);
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, count, task)
+    }
+
+    #[tokio::test]
+    async fn positive_cache_hits_and_expires_at_clamped_ttl() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 10);
+        let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+            build_custom_dns_response(q, 0, false, &[(1, 60, &v4.octets())], None)
+        })
+        .await;
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 2,
+            use_hosts_file: false,
+            cache_max_entries: 16,
+            cache_max_ttl_secs: 10,
+            cache_negative_ttl_secs: 5,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+
+        let first = resolver
+            .lookup("cached.example.test".into(), 443)
+            .await
+            .unwrap();
+        assert_eq!(first, vec![SocketAddr::new(IpAddr::V4(v4), 443)]);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // Cache serves subsequent lookups without hitting upstream.
+        let second = resolver
+            .lookup("cached.example.test".into(), 8443)
+            .await
+            .unwrap();
+        assert_eq!(second, vec![SocketAddr::new(IpAddr::V4(v4), 8443)]);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        task.abort();
+
+        // Exact clamping boundary check: wire TTL 60s clamped to cache_max_ttl_secs 10s.
+        let now = tokio::time::Instant::now();
+        let cache = SharedDnsCache::new(16, 10, 5, 64);
+        cache.insert_positive(
+            "cached.example.test".into(),
+            RecordType::A,
+            Arc::from(vec![IpAddr::V4(v4)]),
+            Some(60),
+            now,
+        );
+        assert!(
+            cache
+                .get(
+                    "cached.example.test",
+                    RecordType::A,
+                    now + Duration::from_secs(9)
+                )
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(
+                    "cached.example.test",
+                    RecordType::A,
+                    now + Duration::from_secs(10)
+                )
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_positive_and_negative_answers_bypass_cache() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 11);
+        let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+            let mut pos = 12usize;
+            while pos < q.len() && q[pos] != 0 {
+                pos += 1 + usize::from(q[pos]);
+            }
+            let name = String::from_utf8_lossy(&q[12..pos]).into_owned();
+            if name.contains("nxzero") {
+                build_custom_dns_response(q, 3, false, &[], Some((120, 0)))
+            } else {
+                build_custom_dns_response(q, 0, false, &[(1, 0, &v4.octets())], None)
+            }
+        })
+        .await;
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            cache_max_entries: 16,
+            cache_max_ttl_secs: 60,
+            cache_negative_ttl_secs: 30,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+
+        let _ = resolver
+            .lookup("zero.example.test".into(), 443)
+            .await
+            .unwrap();
+        let _ = resolver
+            .lookup("zero.example.test".into(), 443)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        let err1 = resolver
+            .lookup("nxzero.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        let err2 = resolver
+            .lookup("nxzero.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err1.kind(), ErrorKind::NotFound);
+        assert_eq!(err2.kind(), ErrorKind::NotFound);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn negative_cache_covers_nxdomain_and_nodata_and_respects_disable() {
+        let (addr, count, task) = spawn_counting_udp_dns(|q, _| {
+            let mut pos = 12usize;
+            while pos < q.len() && q[pos] != 0 {
+                pos += 1 + usize::from(q[pos]);
+            }
+            let name = String::from_utf8_lossy(&q[12..pos]).into_owned();
+            if name.contains("nodata") {
+                build_custom_dns_response(q, 0, false, &[], Some((25, 12)))
+            } else {
+                build_custom_dns_response(q, 3, false, &[], Some((25, 12)))
+            }
+        })
+        .await;
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            cache_max_entries: 16,
+            cache_max_ttl_secs: 300,
+            cache_negative_ttl_secs: 30,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+
+        assert_eq!(
+            resolver
+                .lookup("missing.example.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            resolver
+                .lookup("nodata.example.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // Repeat lookups hit the negative cache without querying upstream again.
+        assert_eq!(
+            resolver
+                .lookup("missing.example.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            resolver
+                .lookup("nodata.example.test".into(), 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // Disabling negative cache forces upstream query every time.
+        let no_neg = DnsSection {
+            cache_negative_ttl_secs: 0,
+            ..dns
+        };
+        let no_neg_resolver = ResolverBudget::from_config(&no_neg).unwrap().connection();
+        let before = count.load(Ordering::SeqCst);
+        let _ = no_neg_resolver
+            .lookup("missing.example.test".into(), 443)
+            .await;
+        let _ = no_neg_resolver
+            .lookup("missing.example.test".into(), 443)
+            .await;
+        assert_eq!(count.load(Ordering::SeqCst) - before, 2);
+        task.abort();
+
+        // Exact negative-TTL expiry boundary check: min(SOA=12, cap=30) = 12s.
+        let now = tokio::time::Instant::now();
+        let cache = SharedDnsCache::new(16, 300, 30, 64);
+        cache.insert_negative("missing.example.test".into(), RecordType::A, Some(12), now);
+        assert_eq!(
+            cache.get(
+                "missing.example.test",
+                RecordType::A,
+                now + Duration::from_secs(11)
+            ),
+            Some(CacheValue::Negative)
+        );
+        assert_eq!(
+            cache.get(
+                "missing.example.test",
+                RecordType::A,
+                now + Duration::from_secs(12)
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn errors_and_incomplete_snapshots_are_never_cached() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 12);
+        let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+            let mut pos = 12usize;
+            while pos < q.len() && q[pos] != 0 {
+                pos += 1 + usize::from(q[pos]);
+            }
+            let qtype = u16::from_be_bytes([q[pos + 1], q[pos + 2]]);
+            let name = String::from_utf8_lossy(&q[12..pos]).into_owned();
+            if name.contains("servfail") {
+                build_custom_dns_response(q, 2, false, &[], None)
+            } else if qtype == 1 {
+                build_custom_dns_response(q, 0, false, &[(1, 60, &v4.octets())], None)
+            } else {
+                build_custom_dns_response(q, 0, true, &[], None)
+            }
+        })
+        .await;
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4First,
+            use_hosts_file: false,
+            cache_max_entries: 16,
+            cache_max_ttl_secs: 60,
+            cache_negative_ttl_secs: 30,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+
+        assert!(
+            resolver
+                .lookup("servfail.example.test".into(), 443)
+                .await
+                .is_err()
+        );
+        let first_count = count.load(Ordering::SeqCst);
+        assert!(
+            resolver
+                .lookup("servfail.example.test".into(), 443)
+                .await
+                .is_err()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), first_count * 2);
+
+        // First lookup caches A, fails closed on truncated AAAA; second lookup must
+        // reuse cached A and still re-query AAAA and fail closed.
+        let before = count.load(Ordering::SeqCst);
+        let err1 = resolver
+            .lookup("partial.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err1.kind(), ErrorKind::InvalidData);
+        let after_first = count.load(Ordering::SeqCst);
+        assert_eq!(after_first - before, 2);
+
+        let err2 = resolver
+            .lookup("partial.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind(), ErrorKind::InvalidData);
+        assert_eq!(count.load(Ordering::SeqCst) - after_first, 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cache_disabled_and_lru_eviction_honor_bounds() {
+        let now = tokio::time::Instant::now();
+        let cache = SharedDnsCache::new(2, 60, 30, 64);
+        let ip = |last| Arc::from(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]);
+        cache.insert_positive("a.test".into(), RecordType::A, ip(1), Some(60), now);
+        cache.insert_positive("b.test".into(), RecordType::A, ip(2), Some(60), now);
+        // Touch a.test so b.test becomes the LRU eviction victim.
+        assert!(cache.get("a.test", RecordType::A, now).is_some());
+        cache.insert_positive("c.test".into(), RecordType::A, ip(3), Some(60), now);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a.test", RecordType::A, now).is_some());
+        assert!(cache.get("c.test", RecordType::A, now).is_some());
+        assert!(cache.get("b.test", RecordType::A, now).is_none());
+
+        let v4 = Ipv4Addr::new(198, 51, 100, 19);
+        let (addr, count, task) = spawn_counting_udp_dns(move |q, _| {
+            build_custom_dns_response(q, 0, false, &[(1, 60, &v4.octets())], None)
+        })
+        .await;
+        let disabled = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            use_hosts_file: false,
+            cache_max_entries: 0,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&disabled).unwrap().connection();
+        let _ = resolver
+            .lookup("nocache.example.test".into(), 443)
+            .await
+            .unwrap();
+        let _ = resolver
+            .lookup("nocache.example.test".into(), 443)
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn in_flight_coalescing_handles_leader_cancel_and_warm_cache_bypasses_permits() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 21);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let queries_bg = Arc::clone(&queries);
+        let dns_task = tokio::spawn(async move {
+            let mut first_seen_tx = Some(first_seen_tx);
+            let mut release_rx = Some(release_rx);
+            let mut buf = [0_u8; 4096];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                let n = queries_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    if let Some(tx) = first_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.take() {
+                        let _ = rx.await;
+                    }
+                    continue;
+                }
+                let resp = build_custom_dns_response(
+                    &buf[..len],
+                    0,
+                    false,
+                    &[(1, 60, &v4.octets())],
+                    None,
+                );
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 5,
+            max_concurrent_lookups: 4,
+            use_hosts_file: false,
+            cache_max_entries: 16,
+            cache_max_ttl_secs: 60,
+            upstreams: vec![format!("udp://{addr}")],
+            ..DnsSection::default()
+        };
+        let budget = ResolverBudget::from_config(&dns).unwrap();
+        let r1 = budget.connection();
+        let r2 = budget.connection();
+        let r3 = budget.connection();
+
+        let leader =
+            tokio::spawn(async move { r1.lookup("coalesce.example.test".into(), 443).await });
+        first_seen_rx.await.unwrap();
+        let f1 = tokio::spawn(async move { r2.lookup("coalesce.example.test".into(), 443).await });
+        let f2 = tokio::spawn(async move { r3.lookup("coalesce.example.test".into(), 443).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+        // Cancel leader: followers must re-elect a leader, resolve, and leak zero permits.
+        leader.abort();
+        let _ = release_tx.send(());
+        assert_eq!(
+            f1.await.unwrap().unwrap(),
+            vec![SocketAddr::new(IpAddr::V4(v4), 443)]
+        );
+        assert_eq!(
+            f2.await.unwrap().unwrap(),
+            vec![SocketAddr::new(IpAddr::V4(v4), 443)]
+        );
+        assert_eq!(budget.global.available_permits(), 4);
+        if let ResolverEngine::Async {
+            cache: Some(cache), ..
+        } = budget.engine.as_ref()
+        {
+            assert_eq!(cache.in_flight_len(), 0);
+        }
+
+        // Warm cache hit succeeds even when every global upstream permit is occupied.
+        let _occupied = budget.global.acquire_many(4).await.unwrap();
+        let hit = tokio::time::timeout(
+            Duration::from_millis(200),
+            budget
+                .connection()
+                .lookup("coalesce.example.test".into(), 8443),
+        )
+        .await
+        .expect("warm cache hit must not wait for saturated upstream permits")
+        .unwrap();
+        assert_eq!(hit, vec![SocketAddr::new(IpAddr::V4(v4), 8443)]);
+        dns_task.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_response_invalidates_preexisting_cached_entry() {
+        let now = tokio::time::Instant::now();
+        let cache = SharedDnsCache::new(8, 60, 30, 64);
+        let ip = Arc::from(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]);
+
+        cache.insert_positive("flip.example.test".into(), RecordType::A, ip, Some(60), now);
+        assert!(cache.get("flip.example.test", RecordType::A, now).is_some());
+
+        // A subsequent zero-TTL positive response must invalidate the stale entry.
+        cache.insert_positive(
+            "flip.example.test".into(),
+            RecordType::A,
+            Arc::from(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66))]),
+            Some(0),
+            now,
+        );
+        assert_eq!(cache.get("flip.example.test", RecordType::A, now), None);
+
+        // Same contract for negative caching.
+        cache.insert_negative("flip.example.test".into(), RecordType::A, Some(30), now);
+        assert_eq!(
+            cache.get("flip.example.test", RecordType::A, now),
+            Some(CacheValue::Negative)
+        );
+        cache.insert_negative("flip.example.test".into(), RecordType::A, Some(0), now);
+        assert_eq!(cache.get("flip.example.test", RecordType::A, now), None);
+    }
+
+    #[tokio::test]
+    async fn in_flight_waiter_never_loses_wakeup_across_rapid_completions() {
+        let cache = Arc::new(SharedDnsCache::new(16, 60, 30, 64));
+        let now = tokio::time::Instant::now();
+        for i in 0..64u32 {
+            let key = CacheKey {
+                name: format!("race-{i}.example.test"),
+                qtype: RecordType::A,
+            };
+            let LookupDecision::Leader(leader) = cache.lookup_or_join(key.clone(), now) else {
+                panic!("first caller must be leader");
+            };
+            let LookupDecision::Follower(waiter) = cache.lookup_or_join(key, now) else {
+                panic!("second caller must be follower");
+            };
+            let addrs: Arc<[IpAddr]> = Arc::from(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);
+            let f_task = tokio::spawn(async move { waiter.wait().await });
+            let l_task = tokio::spawn(async move {
+                leader.complete_positive(addrs, Some(0), now);
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                l_task.await.unwrap();
+                let outcome = f_task.await.unwrap();
+                assert!(matches!(outcome, InFlightOutcome::Addresses(_)));
+            })
+            .await
+            .expect("watch waiter must never lose wakeup");
+        }
+        assert_eq!(cache.in_flight_len(), 0);
     }
 }

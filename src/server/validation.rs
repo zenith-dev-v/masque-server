@@ -736,6 +736,9 @@ fn validate_dns_config(dns: &crate::config::DnsSection) -> anyhow::Result<()> {
     const MAX_DNS_TIMEOUT_SECS: u64 = 30;
     const MAX_DNS_CONCURRENT_LOOKUPS: usize = 4096;
     const MAX_DNS_UPSTREAMS: usize = 16;
+    const MAX_DNS_CACHE_ENTRIES: usize = 65_536;
+    const MAX_DNS_CACHE_TTL_SECS: u64 = 86_400;
+    const MAX_DNS_CACHE_NEGATIVE_TTL_SECS: u64 = 300;
 
     ensure_range(
         "dns.query_timeout_secs",
@@ -749,6 +752,27 @@ fn validate_dns_config(dns: &crate::config::DnsSection) -> anyhow::Result<()> {
         dns.max_concurrent_lookups,
         1,
         MAX_DNS_CONCURRENT_LOOKUPS,
+        "",
+    )?;
+    ensure_range(
+        "dns.cache_max_entries",
+        dns.cache_max_entries,
+        0,
+        MAX_DNS_CACHE_ENTRIES,
+        "",
+    )?;
+    ensure_range(
+        "dns.cache_max_ttl_secs",
+        dns.cache_max_ttl_secs,
+        1,
+        MAX_DNS_CACHE_TTL_SECS,
+        "",
+    )?;
+    ensure_range(
+        "dns.cache_negative_ttl_secs",
+        dns.cache_negative_ttl_secs,
+        0,
+        MAX_DNS_CACHE_NEGATIVE_TTL_SECS,
         "",
     )?;
     if dns.upstreams.len() > MAX_DNS_UPSTREAMS {

@@ -157,3 +157,78 @@
                           (and ptb-full (= ptbTokens ptbBurst) (= ptb-next-tokens (- ptbBurst 1))))))))
 (check-sat)
 (pop)
+
+; Bounded shared async DNS cache TTL clamping and capacity conservation.
+(declare-const dnsCacheWireTtl Int)
+(declare-const dnsCacheHasWireTtl Bool)
+(declare-const dnsCacheMaxTtl Int)
+(declare-const dnsCacheNegMaxTtl Int)
+(declare-const dnsCacheLive Int)
+(declare-const dnsCacheCap Int)
+(define-fun dns-pos-eff () Int
+  (ite (or (not dnsCacheHasWireTtl) (= dnsCacheWireTtl 0) (= dnsCacheMaxTtl 0))
+       0
+       (ite (< dnsCacheWireTtl dnsCacheMaxTtl) dnsCacheWireTtl dnsCacheMaxTtl)))
+(define-fun dns-neg-eff () Int
+  (ite (or (= dnsCacheNegMaxTtl 0) (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0)))
+       0
+       (ite (and dnsCacheHasWireTtl (< dnsCacheWireTtl dnsCacheNegMaxTtl))
+            dnsCacheWireTtl
+            dnsCacheNegMaxTtl)))
+(define-fun dns-cache-next-live () Int
+  (ite (= dnsCacheCap 0)
+       0
+       (ite (< dnsCacheLive dnsCacheCap) (+ dnsCacheLive 1) dnsCacheCap)))
+(push)
+(assert (and (<= 0 dnsCacheWireTtl 4294967295)
+             (<= 1 dnsCacheMaxTtl 86400)
+             (<= 0 dnsCacheNegMaxTtl 300)
+             (<= 0 dnsCacheLive dnsCacheCap 65536)))
+(check-sat)
+(assert (or (< dns-pos-eff 0)
+            (> dns-pos-eff dnsCacheMaxTtl)
+            (and dnsCacheHasWireTtl (> dnsCacheWireTtl 0) (< dns-pos-eff 1))
+            (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0) (distinct dns-pos-eff 0))
+            (< dns-neg-eff 0)
+            (> dns-neg-eff dnsCacheNegMaxTtl)
+            (and dnsCacheHasWireTtl (= dnsCacheWireTtl 0) (distinct dns-neg-eff 0))
+            (< dns-cache-next-live 0)
+            (> dns-cache-next-live dnsCacheCap)))
+(check-sat)
+(pop)
+
+; Bounded dual-stack DNS in-flight map and RFC 2308 CNAME+SOA negative TTL folding.
+(declare-const dnsMaxConcurrent Int)
+(declare-const dnsActiveLookups Int)
+(declare-const dnsInFlight Int)
+(declare-const dnsCnameTtl Int)
+(declare-const dnsSoaRrTtl Int)
+(declare-const dnsSoaMin Int)
+(declare-const dnsNegCap Int)
+(define-fun dns-max-in-flight () Int
+  (ite (< (* 2 dnsMaxConcurrent) 64) 64 (* 2 dnsMaxConcurrent)))
+(define-fun dns-min2 ((a Int) (b Int)) Int (ite (< a b) a b))
+(define-fun dns-rfc2308-raw () Int (dns-min2 dnsCnameTtl (dns-min2 dnsSoaRrTtl dnsSoaMin)))
+(define-fun dns-rfc2308-eff () Int
+  (ite (or (= dnsNegCap 0) (= dns-rfc2308-raw 0))
+       0
+       (dns-min2 dns-rfc2308-raw dnsNegCap)))
+(push)
+(assert (and (<= 1 dnsMaxConcurrent 4096)
+             (<= 0 dnsActiveLookups dnsMaxConcurrent)
+             (<= 0 dnsInFlight (dns-min2 dns-max-in-flight (* 2 dnsActiveLookups)))
+             (<= 0 dnsCnameTtl 4294967295)
+             (<= 0 dnsSoaRrTtl 4294967295)
+             (<= 0 dnsSoaMin 4294967295)
+             (<= 0 dnsNegCap 300)))
+(check-sat)
+(assert (or (> dnsInFlight (* 2 dnsMaxConcurrent))
+            (> dnsInFlight dns-max-in-flight)
+            (< dns-rfc2308-eff 0)
+            (> dns-rfc2308-eff dnsNegCap)
+            (> dns-rfc2308-eff dnsCnameTtl)
+            (> dns-rfc2308-eff dnsSoaRrTtl)
+            (> dns-rfc2308-eff dnsSoaMin)
+            (and (= dns-rfc2308-raw 0) (distinct dns-rfc2308-eff 0))))
+(check-sat)
+(pop)

@@ -30,6 +30,9 @@ mod support;
 #[path = "resource_exhaustion/http3.rs"]
 mod http3;
 
+#[path = "resource_exhaustion/udp_bind.rs"]
+mod udp_bind;
+
 const MAX_CONNECTIONS_PER_IP: usize = 8;
 const MAX_PENDING_AUTH_PER_IP: u64 = 2;
 const MAX_TUNNELS_PER_CONNECTION: usize = 4;

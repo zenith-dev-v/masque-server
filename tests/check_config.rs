@@ -1253,6 +1253,34 @@ upstreams = [
     bad_timeout.dns.query_timeout_secs = 0;
     assert!(masque::server::validate_config(&bad_timeout).is_err());
 
+    let mut bad_cache_entries = valid_cfg.clone();
+    bad_cache_entries.dns.cache_max_entries = 65_537;
+    assert!(masque::server::validate_config(&bad_cache_entries).is_err());
+
+    let mut bad_cache_ttl = valid_cfg.clone();
+    bad_cache_ttl.dns.cache_max_ttl_secs = 0;
+    assert!(masque::server::validate_config(&bad_cache_ttl).is_err());
+
+    let mut bad_cache_ttl_hi = valid_cfg.clone();
+    bad_cache_ttl_hi.dns.cache_max_ttl_secs = 86_401;
+    assert!(masque::server::validate_config(&bad_cache_ttl_hi).is_err());
+
+    let mut bad_neg_ttl = valid_cfg.clone();
+    bad_neg_ttl.dns.cache_negative_ttl_secs = 301;
+    assert!(masque::server::validate_config(&bad_neg_ttl).is_err());
+
+    let mut cache_disabled = valid_cfg.clone();
+    cache_disabled.dns.cache_max_entries = 0;
+    cache_disabled.dns.cache_negative_ttl_secs = 0;
+    masque::server::validate_config(&cache_disabled).unwrap();
+
+    // Default cache fields remain accepted in system mode.
+    let mut system_with_defaults = valid_cfg.clone();
+    system_with_defaults.dns.mode = masque::config::DnsMode::System;
+    system_with_defaults.dns.upstreams.clear();
+    system_with_defaults.dns.ca_cert_path = None;
+    masque::server::validate_config(&system_with_defaults).unwrap();
+
     valid_cfg.dns.ca_cert_path = Some(dir.path().join("missing-ca.crt"));
     assert!(masque::server::validate_config(&valid_cfg).is_err());
 }

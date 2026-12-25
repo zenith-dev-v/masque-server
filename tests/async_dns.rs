@@ -923,3 +923,208 @@ async fn live_server_maps_dns_query_timeout_to_504_dns_timeout() {
 
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn shared_dns_cache_reuses_entries_across_transports_and_enforces_per_caller_policy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = support::TempDir::new("masque-async-dns-shared-cache");
+    let ca_path = dir.path().join("unused-ca.crt");
+
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let tcp_echo = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 1024];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp_sock.local_addr().unwrap().port();
+    let udp_echo = tokio::spawn(async move {
+        let mut buf = [0_u8; 2048];
+        while let Ok((len, peer)) = udp_sock.recv_from(&mut buf).await {
+            let _ = udp_sock.send_to(&buf[..len], peer).await;
+        }
+    });
+
+    let mut map = ZoneMap::new();
+    map.insert(
+        "shared.example.test".into(),
+        (vec![Ipv4Addr::LOCALHOST], vec![]),
+    );
+    let zone = DnsZone(Arc::new(map));
+    let query_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&query_count);
+    let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_sock.local_addr().unwrap();
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 4096];
+        while let Ok((len, peer)) = dns_sock.recv_from(&mut buf).await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let resp = zone.build_answer(&buf[..len]);
+            let _ = dns_sock.send_to(&resp, peer).await;
+        }
+    });
+
+    let mut cfg = server_config_with_both_transports(
+        dir.path(),
+        &ca_path,
+        DnsIpStrategy::Ipv4Only,
+        vec![format!("udp://{dns_addr}")],
+    );
+    cfg.dns.ca_cert_path = None;
+    cfg.dns.cache_max_entries = 64;
+    cfg.dns.cache_max_ttl_secs = 60;
+    // Allow TCP on port tcp_port globally, restrict UDP on the HTTP/3 listener to deny udp_port
+    // indirectly by allowing only tcp_port on HTTP/2 listener 1 via tcp_targets:
+    cfg.listeners[1].tcp_targets = Some(masque::config::TargetRestrictionSection {
+        allow_targets: None,
+        deny_targets: vec![],
+        allow_ports: Some(vec![tcp_port]),
+    });
+
+    let mut server = Server::bind(cfg).await.unwrap();
+    let addrs = server.listen_addrs().to_vec();
+    let h3_addr = addrs[0];
+    let h2_addr = addrs[1];
+    let srv_task = tokio::spawn(async move {
+        server.run().await.unwrap();
+    });
+
+    // 1. HTTP/2 CONNECT populates the shared cache (exactly 1 DNS query for ipv4_only).
+    let (mut h2_client, driver) = connect_h2_client(h2_addr).await;
+    let req = Request::builder()
+        .method(Method::CONNECT)
+        .uri(format!("shared.example.test:{tcp_port}"))
+        .body(())
+        .unwrap();
+    let (resp, mut send) = h2_client.send_request(req, false).unwrap();
+    let resp = tokio::time::timeout(TIMEOUT, resp).await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    send.send_data(Bytes::from_static(b"cached"), true).unwrap();
+    let mut body = resp.into_body();
+    let chunk = tokio::time::timeout(TIMEOUT, body.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&chunk[..], b"cached");
+    assert_eq!(query_count.load(Ordering::SeqCst), 1);
+
+    // 2. HTTP/2 listener port restriction still rejects a cached host on a disallowed port.
+    let denied_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri(format!("shared.example.test:{}", tcp_port.wrapping_add(1)))
+        .body(())
+        .unwrap();
+    let (denied_resp, _) = h2_client.send_request(denied_req, true).unwrap();
+    let denied_resp = tokio::time::timeout(TIMEOUT, denied_resp)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(query_count.load(Ordering::SeqCst), 1);
+    driver.abort();
+
+    // 3. HTTP/3 CONNECT-UDP hits the exact same shared cache with zero additional DNS queries.
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(h3_addr).await.unwrap();
+    let local = sock.local_addr().unwrap();
+    let mut qcfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+    qcfg.verify_peer(false);
+    qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+        .unwrap();
+    qcfg.set_max_idle_timeout(5_000);
+    qcfg.set_initial_max_data(1024 * 1024);
+    qcfg.set_initial_max_stream_data_bidi_local(256 * 1024);
+    qcfg.set_initial_max_stream_data_bidi_remote(256 * 1024);
+    qcfg.set_initial_max_stream_data_uni(256 * 1024);
+    qcfg.set_initial_max_streams_bidi(8);
+    qcfg.set_initial_max_streams_uni(8);
+    qcfg.enable_dgram(true, 64, 64);
+    let scid = quiche::ConnectionId::from_ref(&[9_u8; 16]);
+    let mut quic = quiche::connect(Some("localhost"), &scid, local, h3_addr, &mut qcfg).unwrap();
+    let mut out = [0_u8; 1350];
+    let mut inp = [0_u8; 2048];
+    while !quic.is_established() {
+        while let Ok((len, _)) = quic.send(&mut out) {
+            sock.send(&out[..len]).await.unwrap();
+        }
+        let len = tokio::time::timeout(TIMEOUT, sock.recv(&mut inp))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = quic.recv(
+            &mut inp[..len],
+            quiche::RecvInfo {
+                from: h3_addr,
+                to: local,
+            },
+        );
+    }
+    let mut h3_cfg = quiche::h3::Config::new().unwrap();
+    h3_cfg.enable_extended_connect(true);
+    let mut h3 = quiche::h3::Connection::with_transport(&mut quic, &h3_cfg).unwrap();
+    let udp_path = format!("/.well-known/masque/udp/shared.example.test/{udp_port}/");
+    let udp_stream = h3
+        .send_request(
+            &mut quic,
+            &[
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":protocol", b"connect-udp"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"localhost"),
+                quiche::h3::Header::new(b":path", udp_path.as_bytes()),
+            ],
+            false,
+        )
+        .unwrap();
+    let mut status = None;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while status.is_none() {
+        assert!(tokio::time::Instant::now() < deadline);
+        while let Ok((len, _)) = quic.send(&mut out) {
+            sock.send(&out[..len]).await.unwrap();
+        }
+        let wait = quic
+            .timeout()
+            .unwrap_or(Duration::from_millis(20))
+            .min(Duration::from_millis(20));
+        tokio::select! {
+            recv = sock.recv(&mut inp) => {
+                let len = recv.unwrap();
+                let _ = quic.recv(&mut inp[..len], quiche::RecvInfo { from: h3_addr, to: local });
+            }
+            () = tokio::time::sleep(wait) => { quic.on_timeout(); }
+        }
+        while let Ok((id, event)) = h3.poll(&mut quic) {
+            if id == udp_stream
+                && let quiche::h3::Event::Headers { list, .. } = event
+            {
+                status = list
+                    .iter()
+                    .find(|h| h.name() == b":status")
+                    .map(|h| h.value().to_vec());
+            }
+        }
+    }
+    assert_eq!(status.as_deref(), Some(b"200".as_slice()));
+    assert_eq!(
+        query_count.load(Ordering::SeqCst),
+        1,
+        "HTTP/3 must reuse the HTTP/2-populated shared DNS cache"
+    );
+
+    srv_task.abort();
+    tcp_echo.abort();
+    udp_echo.abort();
+    dns_task.abort();
+}

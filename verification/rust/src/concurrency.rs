@@ -291,3 +291,621 @@ pub fn h2_ip_fin_drains_accepted_ptb_before_close(close_control_first: bool) {
         assert!(final_state.ptb.is_empty());
     });
 }
+
+mod loom_tun_batch {
+    use crate::tun_batch::{BatchSink, ForwardedBatch, PermitGuard, SlotPool};
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::sync::{Arc, Mutex};
+    use std::collections::VecDeque;
+
+    pub struct LoomPermit {
+        in_use: Arc<AtomicUsize>,
+        count: usize,
+    }
+
+    impl PermitGuard for LoomPermit {
+        fn merge_permit(&mut self, mut other: Self) {
+            self.count += other.count;
+            other.count = 0;
+        }
+    }
+
+    impl Drop for LoomPermit {
+        fn drop(&mut self) {
+            if self.count > 0 {
+                let prev = self.in_use.fetch_sub(self.count, Ordering::SeqCst);
+                assert!(prev >= self.count, "permit underflow");
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct LoomSlotPool {
+        pub in_use: Arc<AtomicUsize>,
+        pub cap: usize,
+    }
+
+    impl LoomSlotPool {
+        pub fn new(cap: usize) -> Self {
+            Self {
+                in_use: Arc::new(AtomicUsize::new(0)),
+                cap,
+            }
+        }
+    }
+
+    impl SlotPool for LoomSlotPool {
+        type Guard = LoomPermit;
+
+        fn try_acquire_slot(&self) -> Option<Self::Guard> {
+            let mut cur = self.in_use.load(Ordering::SeqCst);
+            loop {
+                if cur >= self.cap {
+                    return None;
+                }
+                match self.in_use.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        return Some(LoomPermit {
+                            in_use: Arc::clone(&self.in_use),
+                            count: 1,
+                        });
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    pub struct BoundedChannel<T> {
+        queue: VecDeque<T>,
+        cap: usize,
+        closed: bool,
+    }
+
+    pub struct ChannelHandle<T>(Arc<Mutex<BoundedChannel<T>>>);
+
+    impl<T> Clone for ChannelHandle<T> {
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    impl<T> ChannelHandle<T> {
+        pub fn new(cap: usize) -> Self {
+            Self(Arc::new(Mutex::new(BoundedChannel {
+                queue: VecDeque::new(),
+                cap,
+                closed: false,
+            })))
+        }
+
+        pub fn try_recv(&self) -> Option<T> {
+            self.0.lock().unwrap().queue.pop_front()
+        }
+
+        pub fn close_and_drain(&self) -> Vec<T> {
+            let mut ch = self.0.lock().unwrap();
+            ch.closed = true;
+            ch.queue.drain(..).collect()
+        }
+    }
+
+    impl<T> BatchSink<T> for ChannelHandle<T> {
+        fn try_send_batch(&self, item: T) -> Result<(), T> {
+            let mut ch = self.0.lock().unwrap();
+            if ch.closed || ch.queue.len() >= ch.cap {
+                return Err(item);
+            }
+            ch.queue.push_back(item);
+            Ok(())
+        }
+    }
+
+    pub type TestBatch = ForwardedBatch<u8, LoomPermit>;
+}
+
+pub fn forwarded_tun_batch_permits_conserved_under_partial_drain_and_backpressure() {
+    use crate::tun_batch::{PendingBatch, drain_forwarded_batches, flush_batches, stage_packet};
+    use loom_tun_batch::{ChannelHandle, LoomSlotPool, TestBatch};
+
+    explore(|| {
+        let pool = LoomSlotPool::new(2);
+        let channel: ChannelHandle<TestBatch> = ChannelHandle::new(1);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let prod_pool = pool.clone();
+        let prod_ch = channel.clone();
+        let prod_drop = Arc::clone(&dropped);
+        let producer = loom::thread::spawn(move || {
+            let pools = [prod_pool];
+            let sinks = [prod_ch];
+            let mut pending = [PendingBatch::default()];
+            // Stage two packets in one batch, then attempt a second round.
+            for pkt in [1u8, 2u8] {
+                stage_packet(
+                    &pools,
+                    0,
+                    &mut pending,
+                    || Some(pkt),
+                    |_, n| {
+                        prod_drop.fetch_add(n, Ordering::SeqCst);
+                    },
+                );
+            }
+            flush_batches(&sinks, &mut pending, |_, n| {
+                prod_drop.fetch_add(n, Ordering::SeqCst);
+            });
+            loom::thread::yield_now();
+            stage_packet(
+                &pools,
+                0,
+                &mut pending,
+                || Some(3u8),
+                |_, n| {
+                    prod_drop.fetch_add(n, Ordering::SeqCst);
+                },
+            );
+            flush_batches(&sinks, &mut pending, |_, n| {
+                prod_drop.fetch_add(n, Ordering::SeqCst);
+            });
+        });
+
+        let cons_ch = channel.clone();
+        let cons_deliv = Arc::clone(&delivered);
+        let cons_drop = Arc::clone(&dropped);
+        let consumer = loom::thread::spawn(move || {
+            let mut remainder: Option<TestBatch> = None;
+            for _ in 0..4 {
+                let next = remainder.take().or_else(|| cons_ch.try_recv());
+                if let Some(batch) = next {
+                    remainder = drain_forwarded_batches(
+                        batch,
+                        1,
+                        || cons_ch.try_recv(),
+                        |_| {
+                            cons_deliv.fetch_add(1, Ordering::SeqCst);
+                        },
+                    );
+                }
+                loom::thread::yield_now();
+            }
+            if let Some(batch) = remainder {
+                cons_drop.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+            let leftover = cons_ch.close_and_drain();
+            for batch in leftover {
+                cons_drop.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+        });
+
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        assert_eq!(pool.in_use.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            delivered.load(Ordering::SeqCst) + dropped.load(Ordering::SeqCst),
+            3
+        );
+    });
+}
+
+pub fn forwarded_tun_batch_permits_reclaimed_on_receiver_shutdown() {
+    use crate::tun_batch::{PendingBatch, flush_batches, stage_packet};
+    use loom_tun_batch::{ChannelHandle, LoomSlotPool, TestBatch};
+
+    explore(|| {
+        let pool = LoomSlotPool::new(2);
+        let channel: ChannelHandle<TestBatch> = ChannelHandle::new(2);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let prod_pool = pool.clone();
+        let prod_ch = channel.clone();
+        let prod_drop = Arc::clone(&dropped);
+        let producer = loom::thread::spawn(move || {
+            let pools = [prod_pool];
+            let sinks = [prod_ch];
+            let mut pending = [PendingBatch::default()];
+            for pkt in [10u8, 11u8] {
+                stage_packet(
+                    &pools,
+                    0,
+                    &mut pending,
+                    || Some(pkt),
+                    |_, n| {
+                        prod_drop.fetch_add(n, Ordering::SeqCst);
+                    },
+                );
+                flush_batches(&sinks, &mut pending, |_, n| {
+                    prod_drop.fetch_add(n, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let cons_ch = channel.clone();
+        let cons_deliv = Arc::clone(&delivered);
+        let cons_drop = Arc::clone(&dropped);
+        let consumer = loom::thread::spawn(move || {
+            if let Some(batch) = cons_ch.try_recv() {
+                cons_deliv.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+            for batch in cons_ch.close_and_drain() {
+                cons_drop.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+        });
+
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        assert_eq!(pool.in_use.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            delivered.load(Ordering::SeqCst) + dropped.load(Ordering::SeqCst),
+            2
+        );
+    });
+}
+
+pub fn forwarded_tun_batch_invalid_packet_and_full_sink_release_permits() {
+    use crate::tun_batch::{PendingBatch, flush_batches, stage_packet};
+    use loom_tun_batch::{ChannelHandle, LoomSlotPool, TestBatch};
+
+    explore(|| {
+        let pool = LoomSlotPool::new(1);
+        let channel: ChannelHandle<TestBatch> = ChannelHandle::new(1);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let prod_pool = pool.clone();
+        let prod_ch = channel.clone();
+        let prod_drop = Arc::clone(&dropped);
+        let producer = loom::thread::spawn(move || {
+            let pools = [prod_pool];
+            let sinks = [prod_ch];
+            let mut pending = [PendingBatch::default()];
+            // Invalid header fails build(); permit must be returned immediately.
+            stage_packet(
+                &pools,
+                0,
+                &mut pending,
+                || None::<u8>,
+                |_, n| {
+                    prod_drop.fetch_add(n, Ordering::SeqCst);
+                },
+            );
+            // Valid packet should now succeed with the single permit.
+            stage_packet(
+                &pools,
+                0,
+                &mut pending,
+                || Some(42u8),
+                |_, n| {
+                    prod_drop.fetch_add(n, Ordering::SeqCst);
+                },
+            );
+            flush_batches(&sinks, &mut pending, |_, n| {
+                prod_drop.fetch_add(n, Ordering::SeqCst);
+            });
+            // Immediate second packet tests full-sink / permit-contention release.
+            stage_packet(
+                &pools,
+                0,
+                &mut pending,
+                || Some(43u8),
+                |_, n| {
+                    prod_drop.fetch_add(n, Ordering::SeqCst);
+                },
+            );
+            flush_batches(&sinks, &mut pending, |_, n| {
+                prod_drop.fetch_add(n, Ordering::SeqCst);
+            });
+        });
+
+        let cons_ch = channel.clone();
+        let cons_deliv = Arc::clone(&delivered);
+        let cons_drop = Arc::clone(&dropped);
+        let consumer = loom::thread::spawn(move || {
+            if let Some(batch) = cons_ch.try_recv() {
+                cons_deliv.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+            for batch in cons_ch.close_and_drain() {
+                cons_drop.fetch_add(batch.packets.len(), Ordering::SeqCst);
+            }
+        });
+
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        assert_eq!(pool.in_use.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            delivered.load(Ordering::SeqCst) + dropped.load(Ordering::SeqCst),
+            3
+        );
+    });
+}
+
+mod loom_dns_cache {
+    use crate::resolver::coalesce::{CancelOutcome, CoalesceCache, FlightSignal};
+    use loom::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Outcome {
+        Addr(u8),
+        Cancelled,
+        Failed,
+    }
+
+    impl CancelOutcome for Outcome {
+        fn cancelled() -> Self {
+            Self::Cancelled
+        }
+    }
+
+    pub(super) struct LoomFlight {
+        cell: Mutex<Option<Outcome>>,
+        cv: Condvar,
+    }
+
+    pub(super) struct LoomWaiter(Arc<LoomFlight>);
+
+    impl LoomWaiter {
+        pub(super) fn wait(self) -> Outcome {
+            let mut guard = self.0.cell.lock().unwrap();
+            while guard.is_none() {
+                guard = self.0.cv.wait(guard).unwrap();
+            }
+            guard.unwrap()
+        }
+    }
+
+    impl FlightSignal<Outcome> for LoomFlight {
+        type Waiter = LoomWaiter;
+
+        fn new_flight() -> Self {
+            Self {
+                cell: Mutex::new(None),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn subscribe(flight: &Arc<Self>) -> Self::Waiter {
+            LoomWaiter(Arc::clone(flight))
+        }
+
+        fn publish(&self, outcome: Outcome) {
+            *self.cell.lock().unwrap() = Some(outcome);
+            self.cv.notify_all();
+        }
+    }
+
+    pub(super) type TestCache = CoalesceCache<u8, u8, u8, Outcome, LoomFlight>;
+}
+
+pub fn dns_coalesce_single_flight_and_cache_publication() {
+    use crate::resolver::coalesce::{CacheWrite, LookupDecision};
+    use loom_dns_cache::{Outcome, TestCache};
+
+    explore(|| {
+        let cache = Arc::new(TestCache::new(4, 4));
+        let queries = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&cache);
+        let q1 = Arc::clone(&queries);
+        let t1 = loom::thread::spawn(move || match TestCache::lookup_or_join(&c1, 1, 0) {
+            LookupDecision::Hit(v) => v,
+            LookupDecision::Leader(guard) => {
+                q1.fetch_add(1, Ordering::SeqCst);
+                guard.complete(
+                    Outcome::Addr(42),
+                    CacheWrite::Store {
+                        value: 42,
+                        expires_at: 10,
+                    },
+                    0,
+                );
+                42
+            }
+            LookupDecision::Follower(waiter) => match waiter.wait() {
+                Outcome::Addr(v) => v,
+                other => panic!("unexpected follower outcome: {other:?}"),
+            },
+        });
+
+        let c2 = Arc::clone(&cache);
+        let q2 = Arc::clone(&queries);
+        let t2 = loom::thread::spawn(move || match TestCache::lookup_or_join(&c2, 1, 0) {
+            LookupDecision::Hit(v) => v,
+            LookupDecision::Leader(guard) => {
+                q2.fetch_add(1, Ordering::SeqCst);
+                guard.complete(
+                    Outcome::Addr(42),
+                    CacheWrite::Store {
+                        value: 42,
+                        expires_at: 10,
+                    },
+                    0,
+                );
+                42
+            }
+            LookupDecision::Follower(waiter) => match waiter.wait() {
+                Outcome::Addr(v) => v,
+                other => panic!("unexpected follower outcome: {other:?}"),
+            },
+        });
+
+        assert_eq!(t1.join().unwrap(), 42);
+        assert_eq!(t2.join().unwrap(), 42);
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.get(&1, 0), Some(42));
+    });
+}
+
+pub fn dns_coalesce_leader_cancel_wakes_and_elects_replacement() {
+    use crate::resolver::coalesce::{CacheWrite, LookupDecision};
+    use loom_dns_cache::{Outcome, TestCache};
+
+    explore(|| {
+        let cache = Arc::new(TestCache::new(4, 4));
+        let LookupDecision::Leader(first_leader) = TestCache::lookup_or_join(&cache, 7, 0) else {
+            panic!("initial caller must be leader");
+        };
+        let LookupDecision::Follower(waiter) = TestCache::lookup_or_join(&cache, 7, 0) else {
+            panic!("second caller must join first leader");
+        };
+
+        let c_follower = Arc::clone(&cache);
+        let follower = loom::thread::spawn(move || {
+            let outcome = waiter.wait();
+            assert_eq!(outcome, Outcome::Cancelled);
+            match TestCache::lookup_or_join(&c_follower, 7, 0) {
+                LookupDecision::Hit(v) => v,
+                LookupDecision::Leader(guard) => {
+                    guard.complete(
+                        Outcome::Addr(99),
+                        CacheWrite::Store {
+                            value: 99,
+                            expires_at: 10,
+                        },
+                        0,
+                    );
+                    99
+                }
+                LookupDecision::Follower(w) => match w.wait() {
+                    Outcome::Addr(v) => v,
+                    other => panic!("unexpected retry outcome: {other:?}"),
+                },
+            }
+        });
+
+        drop(first_leader);
+        let c_late = Arc::clone(&cache);
+        let late = loom::thread::spawn(move || match TestCache::lookup_or_join(&c_late, 7, 0) {
+            LookupDecision::Hit(v) => v,
+            LookupDecision::Leader(guard) => {
+                guard.complete(
+                    Outcome::Addr(99),
+                    CacheWrite::Store {
+                        value: 99,
+                        expires_at: 10,
+                    },
+                    0,
+                );
+                99
+            }
+            LookupDecision::Follower(w) => match w.wait() {
+                Outcome::Addr(v) => v,
+                other => panic!("unexpected late outcome: {other:?}"),
+            },
+        });
+
+        assert_eq!(follower.join().unwrap(), 99);
+        assert_eq!(late.join().unwrap(), 99);
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.get(&7, 0), Some(99));
+    });
+}
+
+pub fn dns_coalesce_zero_ttl_invalidates_stale_and_never_caches() {
+    use crate::resolver::coalesce::{CacheWrite, LookupDecision};
+    use loom_dns_cache::{Outcome, TestCache};
+
+    explore(|| {
+        let cache = Arc::new(TestCache::new(4, 4));
+        // Seed a stale unexpired entry; a fresh lookup at t=5 returns zero-TTL and must remove it.
+        cache.insert(3, 11, 10, 0);
+        let LookupDecision::Leader(leader) = TestCache::lookup_or_join(&cache, 3, 10) else {
+            panic!("expired entry must elect a leader");
+        };
+        let LookupDecision::Follower(waiter) = TestCache::lookup_or_join(&cache, 3, 10) else {
+            panic!("second caller must join leader");
+        };
+
+        let t_leader = loom::thread::spawn(move || {
+            leader.complete(Outcome::Addr(22), CacheWrite::Invalidate, 10);
+        });
+        let t_waiter = loom::thread::spawn(move || waiter.wait());
+
+        t_leader.join().unwrap();
+        assert_eq!(t_waiter.join().unwrap(), Outcome::Addr(22));
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.get(&3, 10), None);
+        assert_eq!(cache.len(), 0);
+    });
+}
+
+pub fn dns_coalesce_error_and_incomplete_never_cached_and_propagate() {
+    use crate::resolver::coalesce::{CacheWrite, LookupDecision};
+    use loom_dns_cache::{Outcome, TestCache};
+
+    explore(|| {
+        let cache = Arc::new(TestCache::new(4, 4));
+        let LookupDecision::Leader(leader) = TestCache::lookup_or_join(&cache, 5, 0) else {
+            panic!("first caller must be leader");
+        };
+        let LookupDecision::Follower(waiter) = TestCache::lookup_or_join(&cache, 5, 0) else {
+            panic!("second caller must join leader");
+        };
+
+        let t_leader = loom::thread::spawn(move || {
+            leader.complete(Outcome::Failed, CacheWrite::LeaveUnchanged, 0);
+        });
+        let t_waiter = loom::thread::spawn(move || waiter.wait());
+
+        t_leader.join().unwrap();
+        assert_eq!(t_waiter.join().unwrap(), Outcome::Failed);
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.get(&5, 0), None);
+        assert_eq!(cache.len(), 0);
+    });
+}
+
+pub fn dns_coalesce_in_flight_cap_and_follower_drop_safety() {
+    use crate::resolver::coalesce::{CacheWrite, LookupDecision};
+    use loom_dns_cache::{Outcome, TestCache};
+
+    explore(|| {
+        // Only 1 in-flight key may be tracked at a time; a second distinct key still completes safely.
+        let cache = Arc::new(TestCache::new(4, 1));
+        let LookupDecision::Leader(l1) = TestCache::lookup_or_join(&cache, 1, 0) else {
+            panic!("first key must be leader");
+        };
+        let LookupDecision::Follower(f1) = TestCache::lookup_or_join(&cache, 1, 0) else {
+            panic!("duplicate key must coalesce");
+        };
+        let LookupDecision::Leader(l2) = TestCache::lookup_or_join(&cache, 2, 0) else {
+            panic!("overflow key must remain leader without stalling");
+        };
+        assert_eq!(cache.in_flight_len(), 1);
+
+        // Follower drops without waiting; both leaders complete concurrently and reclaim slots.
+        drop(f1);
+        let t1 = loom::thread::spawn(move || {
+            l1.complete(
+                Outcome::Addr(10),
+                CacheWrite::Store {
+                    value: 10,
+                    expires_at: 5,
+                },
+                0,
+            );
+        });
+        let t2 = loom::thread::spawn(move || {
+            l2.complete(
+                Outcome::Addr(20),
+                CacheWrite::Store {
+                    value: 20,
+                    expires_at: 5,
+                },
+                0,
+            );
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(cache.in_flight_len(), 0);
+        assert_eq!(cache.get(&1, 0), Some(10));
+        assert_eq!(cache.get(&2, 0), Some(20));
+    });
+}
