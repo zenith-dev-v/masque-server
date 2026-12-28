@@ -187,9 +187,7 @@ pub(super) async fn serve(
                         "failed to write whole buffer",
                     )));
                 }
-                flow_release.record(written);
-                activity.touch();
-                if let Some(grant) = flow_release.take_after_batch(false, false) {
+                if let Some(grant) = flow_release.on_partial_write(written, || activity.touch()) {
                     body.flow_control().release_capacity(grant)?;
                 }
                 let mut consumed = written;

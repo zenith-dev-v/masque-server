@@ -68,26 +68,23 @@ impl FlowReleaseAccumulator {
         self.total_recorded
     }
 
+    #[inline]
+    pub(crate) fn on_partial_write(
+        &mut self,
+        written: usize,
+        touch_activity: impl FnOnce(),
+    ) -> Option<usize> {
+        if written == 0 {
+            return None;
+        }
+        self.record(written);
+        touch_activity();
+        self.take_after_batch(false, false)
+    }
+
     #[cfg(any(kani, test))]
     pub(crate) const fn total_released(&self) -> usize {
         self.total_released
-    }
-}
-
-/// Returns the updated last-activity timestamp after a vectored write attempt:
-/// any non-zero partial write refreshes the idle deadline immediately rather
-/// than waiting for an entire multi-frame batch to drain.
-#[inline]
-#[cfg_attr(not(any(kani, test)), allow(dead_code))]
-pub(crate) const fn partial_write_refreshes_activity(
-    written: usize,
-    now_ms: u64,
-    last_activity_ms: u64,
-) -> u64 {
-    if written > 0 {
-        now_ms
-    } else {
-        last_activity_ms
     }
 }
 
@@ -183,22 +180,22 @@ mod dst_tests {
                     "seed={seed}: false idle timeout before partial write"
                 );
                 let written = 1 + (rng.next_u64() as usize % (16 * 1024));
-                acc.record(written);
                 oracle_recorded += written;
-                last_activity_ms =
-                    partial_write_refreshes_activity(written, now_ms, last_activity_ms);
+                let grant = acc.on_partial_write(written, || {
+                    last_activity_ms = now_ms;
+                });
                 assert_eq!(last_activity_ms, now_ms);
-                if let Some(grant) = acc.take_after_batch(false, false) {
+                if let Some(grant) = grant {
                     oracle_released += grant;
                 }
                 assert_eq!(acc.total_recorded(), oracle_recorded);
                 assert_eq!(acc.total_released(), oracle_released);
             }
             assert!(now_ms > 4 * idle_timeout_ms, "seed={seed}");
-            // Zero-byte write attempt must never refresh activity.
+            // Zero-byte write attempt must never refresh activity or release capacity.
             assert_eq!(
-                partial_write_refreshes_activity(0, now_ms + 50, last_activity_ms),
-                last_activity_ms
+                acc.on_partial_write(0, || panic!("zero write must not touch activity")),
+                None
             );
             if let Some(grant) = acc.take_all() {
                 oracle_released += grant;

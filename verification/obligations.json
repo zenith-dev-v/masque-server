@@ -1214,13 +1214,15 @@
         "zero_write_returns_write_zero_and_large_empty_buffer_passes_through",
         "dst_buf_write_stream_64_seeds",
         "dst_flow_release_accumulator_conservation_64_seeds",
-        "standard_connect_bulk_batched_relay_and_target_connect_error"
+        "dst_partial_write_progress_refreshes_idle_deadline_64_seeds",
+        "standard_connect_bulk_batched_relay_and_target_connect_error",
+        "slow_unidirectional_tcp_upload_refreshes_idle_timeout_on_partial_writes"
       ],
       "evidence": [
         "h2_buf_tcp_write_conservation",
         "h2_flow_control_release_conservation"
       ],
-      "scope": "Kani proves byte-for-byte conservation and buffer bounds on WriteBufferCore<4> (via FixedWriteBuf<4>) across symbolic write, partial-flush, compaction, flush-before, and pass-through phases, and exact byte conservation with zero pending residue on FlowReleaseAccumulator across 4 symbolic steps. 64-seed SplitMix64 DSTs cover full 68 KiB write buffers and 64 KiB flow-release thresholds; live HTTP/2 integration tests cover 256 KiB batched write_vectored relay and target RST to CONNECT_ERROR."
+      "scope": "Kani proves byte-for-byte conservation and buffer bounds on WriteBufferCore<4> (via FixedWriteBuf<4>) across symbolic write, partial-flush, compaction, flush-before, and pass-through phases, and exact byte conservation, zero pending residue, and non-zero partial-write activity refresh coupling on FlowReleaseAccumulator::on_partial_write. 64-seed SplitMix64 DSTs cover full 68 KiB write buffers, 64 KiB flow-release thresholds, and slow multi-chunk partial writes; live HTTP/2 integration tests cover 256 KiB batched write_vectored relay, target RST to CONNECT_ERROR, and backpressured slow unidirectional upload."
     }
   ],
   "concurrency": [
