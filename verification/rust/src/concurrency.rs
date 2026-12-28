@@ -690,55 +690,94 @@ pub fn dns_coalesce_single_flight_and_cache_publication() {
     explore(|| {
         let cache = Arc::new(TestCache::new(4, 4));
         let queries = Arc::new(AtomicUsize::new(0));
+        let make_keys = Arc::new(AtomicUsize::new(0));
 
         let c1 = Arc::clone(&cache);
         let q1 = Arc::clone(&queries);
-        let t1 = loom::thread::spawn(move || match TestCache::lookup_or_join(&c1, 1, 0) {
-            LookupDecision::Hit(v) => v,
-            LookupDecision::Leader(guard) => {
-                q1.fetch_add(1, Ordering::SeqCst);
-                guard.complete(
-                    Outcome::Addr(42),
-                    CacheWrite::Store {
-                        value: 42,
-                        expires_at: 10,
-                    },
-                    0,
-                );
-                42
+        let m1 = Arc::clone(&make_keys);
+        let t1 = loom::thread::spawn(move || {
+            match TestCache::lookup_or_join_with(
+                &c1,
+                &1,
+                || {
+                    m1.fetch_add(1, Ordering::SeqCst);
+                    1
+                },
+                0,
+            ) {
+                LookupDecision::Hit(v) => v,
+                LookupDecision::Leader(guard) => {
+                    q1.fetch_add(1, Ordering::SeqCst);
+                    guard.complete(
+                        Outcome::Addr(42),
+                        CacheWrite::Store {
+                            value: 42,
+                            expires_at: 10,
+                        },
+                        0,
+                    );
+                    42
+                }
+                LookupDecision::Follower(waiter) => match waiter.wait() {
+                    Outcome::Addr(v) => v,
+                    other => panic!("unexpected follower outcome: {other:?}"),
+                },
             }
-            LookupDecision::Follower(waiter) => match waiter.wait() {
-                Outcome::Addr(v) => v,
-                other => panic!("unexpected follower outcome: {other:?}"),
-            },
         });
 
         let c2 = Arc::clone(&cache);
         let q2 = Arc::clone(&queries);
-        let t2 = loom::thread::spawn(move || match TestCache::lookup_or_join(&c2, 1, 0) {
-            LookupDecision::Hit(v) => v,
-            LookupDecision::Leader(guard) => {
-                q2.fetch_add(1, Ordering::SeqCst);
-                guard.complete(
-                    Outcome::Addr(42),
-                    CacheWrite::Store {
-                        value: 42,
-                        expires_at: 10,
-                    },
-                    0,
-                );
-                42
+        let m2 = Arc::clone(&make_keys);
+        let t2 = loom::thread::spawn(move || {
+            match TestCache::lookup_or_join_with(
+                &c2,
+                &1,
+                || {
+                    m2.fetch_add(1, Ordering::SeqCst);
+                    1
+                },
+                0,
+            ) {
+                LookupDecision::Hit(v) => v,
+                LookupDecision::Leader(guard) => {
+                    q2.fetch_add(1, Ordering::SeqCst);
+                    guard.complete(
+                        Outcome::Addr(42),
+                        CacheWrite::Store {
+                            value: 42,
+                            expires_at: 10,
+                        },
+                        0,
+                    );
+                    42
+                }
+                LookupDecision::Follower(waiter) => match waiter.wait() {
+                    Outcome::Addr(v) => v,
+                    other => panic!("unexpected follower outcome: {other:?}"),
+                },
             }
-            LookupDecision::Follower(waiter) => match waiter.wait() {
-                Outcome::Addr(v) => v,
-                other => panic!("unexpected follower outcome: {other:?}"),
-            },
         });
 
         assert_eq!(t1.join().unwrap(), 42);
         assert_eq!(t2.join().unwrap(), 42);
         assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(make_keys.load(Ordering::SeqCst), 1);
         assert_eq!(cache.in_flight_len(), 0);
+        // Warm cache hit must never invoke make_key.
+        let mut hit_made_key = false;
+        assert!(matches!(
+            TestCache::lookup_or_join_with(
+                &cache,
+                &1,
+                || {
+                    hit_made_key = true;
+                    1
+                },
+                0
+            ),
+            LookupDecision::Hit(42)
+        ));
+        assert!(!hit_made_key);
         assert_eq!(cache.get(&1, 0), Some(42));
     });
 }
@@ -907,5 +946,58 @@ pub fn dns_coalesce_in_flight_cap_and_follower_drop_safety() {
         assert_eq!(cache.in_flight_len(), 0);
         assert_eq!(cache.get(&1, 0), Some(10));
         assert_eq!(cache.get(&2, 0), Some(20));
+    });
+}
+
+pub fn doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen() {
+    use crate::resolver::doq_slot::DoqSlotState;
+
+    explore(|| {
+        let slot: Arc<DoqSlotState<u8>> = Arc::new(DoqSlotState::new());
+        let s1 = Arc::clone(&slot);
+        let s2 = Arc::clone(&slot);
+
+        let t1 = loom::thread::spawn(move || s1.install_or_get(1));
+        let t2 = loom::thread::spawn(move || s2.install_or_get(2));
+
+        let (g1, h1, cached1) = t1.join().unwrap();
+        let (g2, h2, cached2) = t2.join().unwrap();
+        // Both threads must converge on the exact same winning handle and generation.
+        assert_eq!(g1, g2);
+        assert_eq!(h1, h2);
+        assert_ne!(cached1, cached2);
+
+        // Evict winner, install fresh generation, then verify stale eviction is a no-op.
+        assert!(slot.evict_if_generation(g1));
+        let (g_fresh, h_fresh, was_cached) = slot.install_or_get(9);
+        assert!(!was_cached);
+        assert_ne!(g_fresh, g1);
+        assert!(!slot.evict_if_generation(g1));
+        assert_eq!(slot.get(), Some((g_fresh, h_fresh)));
+    });
+}
+
+pub fn doq_slot_retry_policy_never_retries_fresh_or_invalid_data() {
+    use crate::resolver::doq_slot::DoqSlotState;
+
+    explore(|| {
+        assert!(!DoqSlotState::<u8>::should_retry(false, false));
+        assert!(!DoqSlotState::<u8>::should_retry(false, true));
+        assert!(!DoqSlotState::<u8>::should_retry(true, true));
+        assert!(DoqSlotState::<u8>::should_retry(true, false));
+
+        // Concurrent stale evictions on the same generation succeed at most once.
+        let slot: Arc<DoqSlotState<u8>> = Arc::new(DoqSlotState::new());
+        let (g, _, was_cached) = slot.install_or_get(7);
+        assert!(!was_cached);
+
+        let s1 = Arc::clone(&slot);
+        let s2 = Arc::clone(&slot);
+        let t1 = loom::thread::spawn(move || s1.evict_if_generation(g));
+        let t2 = loom::thread::spawn(move || s2.evict_if_generation(g));
+        let e1 = t1.join().unwrap();
+        let e2 = t2.join().unwrap();
+        assert_ne!(e1, e2);
+        assert_eq!(slot.get(), None);
     });
 }

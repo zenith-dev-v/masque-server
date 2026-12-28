@@ -2716,6 +2716,26 @@ impl dns_cache_core::CacheIndex<u8> for FixedCacheIndex2 {
     }
 }
 
+impl dns_cache_core::CacheIndexBorrow<u8> for FixedCacheIndex2 {
+    fn get_slot_borrowed<Q>(&self, key: &Q) -> Option<usize>
+    where
+        u8: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        if let Some((k, slot)) = self.e0
+            && std::borrow::Borrow::<Q>::borrow(&k) == key
+        {
+            return Some(slot);
+        }
+        if let Some((k, slot)) = self.e1
+            && std::borrow::Borrow::<Q>::borrow(&k) == key
+        {
+            return Some(slot);
+        }
+        None
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(12)]
 fn dns_cache_ttl_clamping_and_zero_bypass() {
@@ -3078,7 +3098,7 @@ fn dns_cache_lru_matches_reference_oracle() {
                 oracle.insert(max_entries, key, val, exp, now);
             }
             1 => {
-                let actual = table.get(&key, now).copied();
+                let actual = table.get_borrowed(&key, now).copied();
                 let expected = oracle.get(key, now);
                 assert!(actual == expected);
             }
@@ -3091,7 +3111,7 @@ fn dns_cache_lru_matches_reference_oracle() {
 
     let probe: u8 = kani::any();
     kani::assume(probe < 3);
-    assert!(table.get(&probe, now).copied() == oracle.get(probe, now));
+    assert!(table.get_borrowed(&probe, now).copied() == oracle.get(probe, now));
     table.check_invariants();
 }
 

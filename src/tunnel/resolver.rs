@@ -16,6 +16,8 @@ use crate::dns::{RecordType, normalize_dns_name};
 mod cache;
 mod cache_core;
 mod coalesce;
+mod doq_slot;
+mod doq_state;
 mod strategy;
 mod system_files;
 mod transport;
