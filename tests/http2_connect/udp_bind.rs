@@ -124,23 +124,40 @@ async fn recv_h2_capsules(
     frames
 }
 
+async fn recv_h2_bound_datagrams(
+    body: &mut h2::RecvStream,
+    decoder: &mut CapsuleDecoder,
+    uncompressed_contexts: &[u64],
+    wanted: usize,
+) -> Vec<(u64, Option<SocketAddr>, Vec<u8>)> {
+    recv_h2_capsules(body, decoder, wanted)
+        .await
+        .into_iter()
+        .map(|frame| {
+            let CapsuleFrame::Datagram(raw) = frame else {
+                panic!("expected Datagram capsule, got {frame:?}");
+            };
+            let (context_id, cid_len) = varint::decode(&raw).unwrap();
+            let tail = &raw[cid_len..];
+            if uncompressed_contexts.contains(&context_id) {
+                let (peer, udp_payload) = decode_uncompressed_payload(tail).unwrap();
+                (context_id, Some(peer), udp_payload.to_vec())
+            } else {
+                (context_id, None, tail.to_vec())
+            }
+        })
+        .collect()
+}
+
 async fn recv_h2_bound_datagram(
     body: &mut h2::RecvStream,
     decoder: &mut CapsuleDecoder,
     uncompressed_contexts: &[u64],
 ) -> (u64, Option<SocketAddr>, Vec<u8>) {
-    let frame = recv_h2_capsules(body, decoder, 1).await.pop().unwrap();
-    let CapsuleFrame::Datagram(raw) = frame else {
-        panic!("expected Datagram capsule, got {frame:?}");
-    };
-    let (context_id, cid_len) = varint::decode(&raw).unwrap();
-    let tail = &raw[cid_len..];
-    if uncompressed_contexts.contains(&context_id) {
-        let (peer, udp_payload) = decode_uncompressed_payload(tail).unwrap();
-        (context_id, Some(peer), udp_payload.to_vec())
-    } else {
-        (context_id, None, tail.to_vec())
-    }
+    recv_h2_bound_datagrams(body, decoder, uncompressed_contexts, 1)
+        .await
+        .pop()
+        .unwrap()
 }
 
 async fn wait_for_h2_reset(body: &mut h2::RecvStream) -> h2::Reason {
@@ -253,10 +270,7 @@ async fn http2_udp_bind_wildcard_uncompressed_and_compressed_multiplexing() {
     peer_a.send_to(b"h2-in-a", from_a).await.unwrap();
     peer_b.send_to(b"h2-in-b", from_a).await.unwrap();
     peer_c.send_to(b"h2-unsol-c", from_a).await.unwrap();
-    let mut received = Vec::new();
-    for _ in 0..3 {
-        received.push(recv_h2_bound_datagram(&mut resp_body, &mut decoder, &[2]).await);
-    }
+    let received = recv_h2_bound_datagrams(&mut resp_body, &mut decoder, &[2], 3).await;
     assert!(received.contains(&(2, Some(addr_a), b"h2-in-a".to_vec())));
     assert!(received.contains(&(2, Some(addr_b), b"h2-in-b".to_vec())));
     assert!(received.contains(&(2, Some(addr_c), b"h2-unsol-c".to_vec())));

@@ -4,6 +4,7 @@
 //! platform syscalls directly. Linux uses batched UDP and offload features;
 //! other platforms keep portable Tokio fallbacks.
 
+pub(crate) mod buf_tcp;
 pub(crate) mod quic;
 #[cfg(target_os = "linux")]
 pub(crate) mod quic_uring;

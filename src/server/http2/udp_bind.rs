@@ -16,8 +16,8 @@ use tracing::{info, warn};
 use super::ConnectionContext;
 use super::request::{CAPSULE_PROTOCOL, CONNECT_UDP_BIND, PROXY_PUBLIC_ADDRESS};
 use super::support::{
-    Activity, TunnelMetricsGuard, send_data, send_error_with_proxy_status, until_reset,
-    wait_until_idle,
+    Activity, CapsuleSlabPool, TunnelMetricsGuard, send_data, send_error_with_proxy_status,
+    until_reset, wait_until_idle,
 };
 use crate::capsule::udp_bind::{UdpBindCapsuleEvent, UdpBindCapsules};
 use crate::capsule::{CapsuleFrame, encoder};
@@ -43,6 +43,30 @@ const MAX_UDP_PAYLOAD: usize = 65_527;
 // At most one additional reply can be in the flow-controlled writer.
 const MAX_CONTROL_RESPONSES: usize = 128;
 const INGRESS_QUEUE_CAPACITY: usize = 256;
+const INGRESS_SLAB_BYTES: usize = 64 * 1024;
+const MAX_ENCODED_BATCH_BYTES: usize = 64 * 1024;
+
+fn encoded_bound_capsule_len(
+    context_id: u64,
+    uncompressed_peer: Option<SocketAddr>,
+    payload_len: usize,
+) -> Option<(usize, usize)> {
+    let value_len = encoded_bound_datagram_payload_len(context_id, uncompressed_peer, payload_len)?;
+    let len_varint = varint::encoded_len(value_len as u64).ok()?;
+    Some((value_len, 1 + len_varint + value_len))
+}
+
+fn encode_bound_capsule_into(
+    context_id: u64,
+    uncompressed_peer: Option<SocketAddr>,
+    payload: &[u8],
+    value_len: usize,
+    out: &mut BytesMut,
+) -> bool {
+    let _ = varint::encode_to_buf(crate::capsule::CAPSULE_DATAGRAM, out);
+    let _ = varint::encode_to_buf(value_len as u64, out);
+    encode_bound_datagram_payload(context_id, uncompressed_peer, payload, out).is_ok()
+}
 
 struct AbortOnDrop(Vec<JoinHandle<()>>);
 
@@ -154,6 +178,7 @@ pub(super) async fn serve(
         let policy = prepared.policy.clone();
         recv_tasks.push(tokio::spawn(async move {
             let mut buffer = vec![0u8; max_payload + 1];
+            let mut slab = BytesMut::with_capacity(INGRESS_SLAB_BYTES);
             loop {
                 let (len, raw_peer) = match recv_sock.recv_from(&mut buffer).await {
                     Ok(received) => received,
@@ -173,11 +198,16 @@ pub(super) async fn serve(
                     metrics.record_udp_bind_policy_drop(1);
                     continue;
                 }
-                if tx
-                    .send(Ok((peer, Bytes::copy_from_slice(&buffer[..len]))))
-                    .await
-                    .is_err()
-                {
+                let payload = if len <= INGRESS_SLAB_BYTES / 4 {
+                    if slab.capacity() < len {
+                        slab = BytesMut::with_capacity(INGRESS_SLAB_BYTES);
+                    }
+                    slab.extend_from_slice(&buffer[..len]);
+                    slab.split().freeze()
+                } else {
+                    Bytes::copy_from_slice(&buffer[..len])
+                };
+                if tx.send(Ok((peer, payload))).await.is_err() {
                     return;
                 }
             }
@@ -365,39 +395,57 @@ pub(super) async fn serve(
 
     let target_to_client = async {
         let mut control_open = true;
-        let mut buf = BytesMut::new();
+        let mut capsule_pool = CapsuleSlabPool::new();
+        let mut response_capsules = BytesMut::new();
+        let mut capsule_lens: Vec<usize> = Vec::new();
+        let mut pending_packet: Option<(SocketAddr, Bytes)> = None;
         loop {
             if !control_open {
                 return Ok::<_, RelayError>(());
             }
-            let packet = tokio::select! {
-                biased;
-                control = control_rx.recv(), if control_open => {
-                    match control {
-                        Some(frame) => send_data(&mut send, frame, false).await?,
-                        None => control_open = false,
+            let packet = if let Some(packet) = pending_packet.take() {
+                match control_rx.try_recv() {
+                    Ok(control) => {
+                        pending_packet = Some(packet);
+                        send_data(&mut send, control, false).await?;
+                        continue;
                     }
-                    continue;
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        control_open = false;
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => packet,
                 }
-                inbound = ingress_rx.recv(), if control_open => {
-                    match inbound {
-                        Some(Ok(packet)) => packet,
-                        Some(Err(err)) => return Err(RelayError::Target(err)),
-                        None => {
-                            return Err(RelayError::Target(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "bound UDP receive path closed",
-                            )));
+            } else {
+                tokio::select! {
+                    biased;
+                    control = control_rx.recv(), if control_open => {
+                        match control {
+                            Some(frame) => send_data(&mut send, frame, false).await?,
+                            None => control_open = false,
+                        }
+                        continue;
+                    }
+                    inbound = ingress_rx.recv(), if control_open => {
+                        match inbound {
+                            Some(Ok(packet)) => packet,
+                            Some(Err(err)) => return Err(RelayError::Target(err)),
+                            None => {
+                                return Err(RelayError::Target(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "bound UDP receive path closed",
+                                )));
+                            }
                         }
                     }
                 }
             };
-            let (peer, payload) = packet;
-            let decision = {
+            let resolve = |peer: SocketAddr| {
                 let table = contexts.lock().expect("udp bind table poisoned");
                 table.resolve_ingress(peer, |p| policy.is_allowed_socket(p))
             };
-            let (context_id, uncompressed_peer) = match decision {
+            let (peer, payload) = packet;
+            let (first_context_id, first_uncompressed_peer) = match resolve(peer) {
                 IngressDecision::ForwardCompressed { context_id } => (context_id, None),
                 IngressDecision::ForwardUncompressed { context_id, peer } => {
                     (context_id, Some(peer))
@@ -411,27 +459,90 @@ pub(super) async fn serve(
                     continue;
                 }
             };
-            let Some(value_len) =
-                encoded_bound_datagram_payload_len(context_id, uncompressed_peer, payload.len())
+            let Some((first_value_len, first_capsule_len)) =
+                encoded_bound_capsule_len(first_context_id, first_uncompressed_peer, payload.len())
             else {
                 context.metrics.record_udp_target_oversize(1);
                 continue;
             };
-            let Ok(len_varint) = varint::encoded_len(value_len as u64) else {
-                continue;
-            };
-            buf.clear();
-            buf.reserve(1 + len_varint + value_len);
-            let _ = varint::encode_to_buf(crate::capsule::CAPSULE_DATAGRAM, &mut buf);
-            let _ = varint::encode_to_buf(value_len as u64, &mut buf);
-            if encode_bound_datagram_payload(context_id, uncompressed_peer, &payload, &mut buf)
-                .is_err()
-            {
+            capsule_pool.prepare(&mut response_capsules, first_capsule_len.max(16 * 1024));
+            capsule_lens.clear();
+            if !encode_bound_capsule_into(
+                first_context_id,
+                first_uncompressed_peer,
+                &payload,
+                first_value_len,
+                &mut response_capsules,
+            ) {
+                response_capsules.clear();
                 continue;
             }
+            capsule_lens.push(first_capsule_len);
+            while response_capsules.len() < MAX_ENCODED_BATCH_BYTES
+                && control_rx.is_empty()
+                && !control_rx.is_closed()
+            {
+                let (next_peer, next_payload) = match ingress_rx.try_recv() {
+                    Ok(Ok(packet)) => packet,
+                    Ok(Err(err)) => return Err(RelayError::Target(err)),
+                    Err(mpsc::error::TryRecvError::Empty)
+                    | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                };
+                let (next_context_id, next_uncompressed_peer) = match resolve(next_peer) {
+                    IngressDecision::ForwardCompressed { context_id } => (context_id, None),
+                    IngressDecision::ForwardUncompressed { context_id, peer } => {
+                        (context_id, Some(peer))
+                    }
+                    IngressDecision::DropPolicy => {
+                        context.metrics.record_udp_bind_policy_drop(1);
+                        continue;
+                    }
+                    IngressDecision::DropNoContext => {
+                        context.metrics.record_udp_bind_no_context_drop(1);
+                        continue;
+                    }
+                };
+                if next_context_id != first_context_id {
+                    pending_packet = Some((next_peer, next_payload));
+                    break;
+                }
+                let Some((next_value_len, next_capsule_len)) = encoded_bound_capsule_len(
+                    next_context_id,
+                    next_uncompressed_peer,
+                    next_payload.len(),
+                ) else {
+                    context.metrics.record_udp_target_oversize(1);
+                    continue;
+                };
+                if response_capsules.len().saturating_add(next_capsule_len)
+                    > MAX_ENCODED_BATCH_BYTES
+                {
+                    pending_packet = Some((next_peer, next_payload));
+                    break;
+                }
+                let before = response_capsules.len();
+                response_capsules.reserve(next_capsule_len);
+                if encode_bound_capsule_into(
+                    next_context_id,
+                    next_uncompressed_peer,
+                    &next_payload,
+                    next_value_len,
+                    &mut response_capsules,
+                ) {
+                    capsule_lens.push(next_capsule_len);
+                } else {
+                    response_capsules.truncate(before);
+                }
+            }
             activity.touch();
-            send_bound_datagram_data(&mut send, buf.split().freeze(), context_id, &contexts)
-                .await?;
+            send_bound_datagram_data(
+                &mut send,
+                capsule_pool.take_chunk(&mut response_capsules),
+                &capsule_lens,
+                first_context_id,
+                &contexts,
+            )
+            .await?;
         }
     };
 
@@ -469,34 +580,47 @@ pub(super) async fn serve(
     }
 }
 
-/// Send one bound DATAGRAM capsule over HTTP/2 flow control, re-checking whether
-/// `context_id` was closed while waiting for initial stream capacity before
-/// writing byte 0 (`draft-ietf-masque-connect-udp-listen` §3.3).
+/// Send one or more coalesced bound DATAGRAM capsules for `context_id` over
+/// HTTP/2 flow control, re-checking whether `context_id` was closed while
+/// waiting for stream capacity so unstarted capsules are purged at capsule
+/// boundaries without truncating any already-started capsule
+/// (`draft-ietf-masque-connect-udp-listen` §3.3).
 async fn send_bound_datagram_data(
     send: &mut SendStream<Bytes>,
     mut data: Bytes,
+    capsule_lens: &[usize],
     context_id: u64,
     contexts: &Mutex<UdpBindContextTable>,
 ) -> Result<(), h2::Error> {
-    let mut started = false;
+    let mut capsule_idx = 0usize;
+    let mut in_capsule_remaining = 0usize;
     while data.has_remaining() {
         send.reserve_capacity(data.remaining());
         let capacity = poll_fn(|cx| send.poll_capacity(cx))
             .await
             .ok_or_else(|| h2::Error::from(Reason::STREAM_CLOSED))??;
-        if !started {
-            let active = contexts
-                .lock()
-                .expect("udp bind table poisoned")
-                .is_context_active(context_id);
-            if !active {
-                // Reclaim the unbuffered capacity reservation before returning,
-                // otherwise a subsequent smaller send hits Ordering::Less in h2
-                // without clearing send_capacity_inc and can stall poll_capacity.
+        let active = contexts
+            .lock()
+            .expect("udp bind table poisoned")
+            .is_context_active(context_id);
+        if !active {
+            if in_capsule_remaining == 0 {
+                // At a capsule boundary (byte 0 of the next capsule has not
+                // been written yet): reclaim the unbuffered capacity
+                // reservation before returning, otherwise a subsequent smaller
+                // send hits Ordering::Less in h2 without clearing
+                // send_capacity_inc and can stall poll_capacity.
                 send.reserve_capacity(0);
                 return Ok(());
             }
-            started = true;
+            // Mid-capsule: finish only the already-started capsule and drop
+            // all subsequent coalesced capsules in this batch, reclaiming
+            // their reserved capacity right away so subsequent smaller sends
+            // do not hit Ordering::Less in h2 and stall poll_capacity.
+            if data.len() > in_capsule_remaining {
+                data.truncate(in_capsule_remaining);
+                send.reserve_capacity(in_capsule_remaining);
+            }
         }
         let take = capacity.min(data.remaining());
         let chunk = if take == data.len() {
@@ -505,6 +629,16 @@ async fn send_bound_datagram_data(
             data.split_to(take)
         };
         send.send_data(chunk, false)?;
+        let mut consumed = take;
+        while consumed > 0 {
+            if in_capsule_remaining == 0 {
+                in_capsule_remaining = capsule_lens[capsule_idx];
+                capsule_idx += 1;
+            }
+            let step = consumed.min(in_capsule_remaining);
+            in_capsule_remaining -= step;
+            consumed -= step;
+        }
     }
     Ok(())
 }
