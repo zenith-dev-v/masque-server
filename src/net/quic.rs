@@ -1900,4 +1900,214 @@ mod tests {
         });
         assert_eq!(packets, [(1200, 1), (1200, 2), (600, 3)]);
     }
+
+    #[test]
+    fn dst_send_packet_batch_arena_and_empty_gso_guard_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let lengths = [0usize, 1, 64, 512, 1200, 1350];
+        let peers: [SocketAddr; 3] = [
+            "127.0.0.1:4433".parse().unwrap(),
+            "127.0.0.1:4434".parse().unwrap(),
+            "[::1]:4433".parse().unwrap(),
+        ];
+        let agg_limits = [512usize, 2400, 10_000, 65_535];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x7a2b_9c4e_1f6d_3850);
+            let mut batch = SendPacketBatch::new();
+            let mut oracle: Vec<(Vec<u8>, SocketAddr, SocketAddr)> = Vec::new();
+            let mut pending_group_break = false;
+            let mut expected_shared = false;
+
+            for step in 0usize..200 {
+                let op = rng.next_u64() % 10;
+                let prev_used = batch.used;
+                let prev_arena_used = batch.arena_used;
+                let prev_packet_count = batch.packet_count();
+                let prev_byte_count = batch.byte_count();
+                let prev_shared = batch.shared;
+
+                match op {
+                    0 => {
+                        batch.clear();
+                        oracle.clear();
+                        pending_group_break = false;
+                        expected_shared = false;
+                        assert!(batch.is_empty());
+                        assert!(!batch.shared);
+                    }
+                    1 => {
+                        batch.start_group();
+                        if !oracle.is_empty() {
+                            pending_group_break = true;
+                        }
+                    }
+                    2..=4 => {
+                        let len = lengths[rng.next_u64() as usize % lengths.len()];
+                        let to = peers[rng.next_u64() as usize % peers.len()];
+                        let info = send_info(to);
+                        let enable_gso = (rng.next_u64() & 1) == 1;
+                        let agg = agg_limits[rng.next_u64() as usize % agg_limits.len()];
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((seed as usize + step + i) & 0xff) as u8)
+                            .collect();
+                        batch.push(&payload, info, enable_gso, agg);
+                        oracle.push((payload, info.from, info.to));
+                        if pending_group_break {
+                            assert_eq!(batch.used, prev_used + 1, "seed={seed} step={step}");
+                            expected_shared = true;
+                            pending_group_break = false;
+                        }
+                    }
+                    _ => {
+                        let len = lengths[rng.next_u64() as usize % lengths.len()];
+                        let write_cap = len.max(1);
+                        let to = peers[rng.next_u64() as usize % peers.len()];
+                        let info = send_info(to);
+                        let enable_gso = (rng.next_u64() & 1) == 1;
+                        let agg = agg_limits[rng.next_u64() as usize % agg_limits.len()];
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((seed as usize ^ step ^ i) & 0xff) as u8)
+                            .collect();
+                        let mode = op % 3;
+                        let prev_snapshot: Vec<_> = batch
+                            .active()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                (
+                                    m.range.clone(),
+                                    m.segment_size,
+                                    m.segments,
+                                    batch.message_bytes(i).to_vec(),
+                                )
+                            })
+                            .collect();
+
+                        let res = batch.try_write_in_place(
+                            write_cap,
+                            enable_gso,
+                            agg,
+                            |dst| {
+                                if mode == 2 {
+                                    Err(())
+                                } else {
+                                    dst[..len].copy_from_slice(&payload);
+                                    Ok((len, info))
+                                }
+                            },
+                            |written, _| {
+                                assert_eq!(written, payload.as_slice());
+                                mode == 1
+                            },
+                        );
+
+                        if mode == 1 {
+                            assert_eq!(res, Ok((len, true)), "seed={seed} step={step}");
+                            oracle.push((payload, info.from, info.to));
+                            if pending_group_break {
+                                assert_eq!(batch.used, prev_used + 1, "seed={seed} step={step}");
+                                expected_shared = true;
+                                pending_group_break = false;
+                            }
+                        } else {
+                            if mode == 2 {
+                                assert_eq!(res, Err(()), "seed={seed} step={step}");
+                            } else {
+                                assert_eq!(res, Ok((len, false)), "seed={seed} step={step}");
+                            }
+                            assert_eq!(batch.used, prev_used, "seed={seed} step={step}");
+                            assert_eq!(
+                                batch.arena_used, prev_arena_used,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(
+                                batch.packet_count(),
+                                prev_packet_count,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(
+                                batch.byte_count(),
+                                prev_byte_count,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(batch.shared, prev_shared, "seed={seed} step={step}");
+                            for (i, (range, seg_sz, segs, bytes)) in
+                                prev_snapshot.iter().enumerate()
+                            {
+                                let m = &batch.active()[i];
+                                assert_eq!(&m.range, range);
+                                assert_eq!(m.segment_size, *seg_sz);
+                                assert_eq!(m.segments, *segs);
+                                assert_eq!(batch.message_bytes(i), bytes.as_slice());
+                            }
+                        }
+                    }
+                }
+
+                let expected_bytes: usize = oracle.iter().map(|(p, ..)| p.len()).sum();
+                assert_eq!(
+                    batch.packet_count(),
+                    oracle.len(),
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(
+                    batch.byte_count(),
+                    expected_bytes,
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(batch.shared, expected_shared, "seed={seed} step={step}");
+
+                let mut prev_end = 0usize;
+                let mut reconstructed = Vec::with_capacity(oracle.len());
+                for (idx, msg) in batch.active().iter().enumerate() {
+                    assert!(msg.range.start >= prev_end, "seed={seed} step={step}");
+                    assert!(msg.range.start <= msg.range.end, "seed={seed} step={step}");
+                    assert!(msg.range.end <= batch.arena_used, "seed={seed} step={step}");
+                    prev_end = msg.range.end;
+
+                    let bytes = batch.message_bytes(idx);
+                    if msg.range.is_empty() {
+                        assert_eq!(msg.segments, 1, "seed={seed} step={step}");
+                        assert_eq!(msg.segment_size, 0, "seed={seed} step={step}");
+                        reconstructed.push((Vec::new(), msg.from, msg.to));
+                    } else {
+                        assert!(msg.segment_size > 0, "seed={seed} step={step}");
+                        assert!(
+                            (1..=MAX_BATCH_PACKETS).contains(&msg.segments),
+                            "seed={seed} step={step}"
+                        );
+                        let slices: Vec<&[u8]> = bytes.chunks(msg.segment_size).collect();
+                        assert_eq!(slices.len(), msg.segments, "seed={seed} step={step}");
+                        for (s_idx, slice) in slices.iter().enumerate() {
+                            if s_idx + 1 < slices.len() {
+                                assert_eq!(slice.len(), msg.segment_size);
+                            } else {
+                                assert!(!slice.is_empty() && slice.len() <= msg.segment_size);
+                            }
+                            reconstructed.push((slice.to_vec(), msg.from, msg.to));
+                        }
+                    }
+                }
+                assert_eq!(reconstructed, oracle, "seed={seed} step={step}");
+
+                #[cfg(target_os = "linux")]
+                {
+                    let mut visited = Vec::with_capacity(oracle.len());
+                    batch.for_each_packet(|p, from, to| visited.push((p.to_vec(), from, to)));
+                    assert_eq!(visited, oracle, "seed={seed} step={step}");
+                }
+            }
+        }
+    }
 }
