@@ -262,78 +262,133 @@ fn uring_buf_ring_layout_and_indexing() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(5)]
 fn uring_send_pool_slot_conservation() {
     use uring_state::SendPoolBookkeeping;
 
-    let mut pool = SendPoolBookkeeping::new(2);
-    let mut retry_scratch = [0u16; 2];
+    const CAP: usize = 2;
+    let mut pool = SendPoolBookkeeping::new(CAP);
+    let mut retry_scratch = [0u16; CAP];
+    let mut staged_count = 0usize;
+    let mut saw_active_replace = false;
+    let mut saw_short_drain = false;
+    let mut saw_double_flight_rejected = false;
+    let mut saw_clean_drain = false;
     pool.check_invariants();
 
-    // Phase 1: exercise staging, active GSO aggregation, disjoint split-copy,
-    // submission, and staged release.
-    let s0 = pool.acquire_staged().expect("slot 0 available");
-    assert_eq!(pool.replace_active(Some(s0)), None);
-    let mode: u8 = kani::any();
-    kani::assume(mode < 3);
-    match mode {
-        0 => {
-            let s1 = pool.acquire_staged().expect("slot 1 available");
-            let next_active = if kani::any() { Some(s1) } else { None };
-            let prev = pool.replace_active(next_active).expect("s0 active");
-            pool.submit_staged(prev);
-            if next_active.is_none() {
-                if kani::any() {
-                    pool.release_staged(s1);
+    for _step in 0..4 {
+        let op: u8 = kani::any();
+        kani::assume(op < 6);
+        match op {
+            0 => {
+                if let Some(id) = pool.acquire_staged() {
+                    assert!(usize::from(id) < CAP);
+                    assert!(!pool.is_in_flight(id));
+                    staged_count += 1;
+                    if let Some(old) = pool.replace_active(Some(id)) {
+                        saw_active_replace = true;
+                        staged_count -= 1;
+                        if kani::any() {
+                            pool.submit_staged(old);
+                        } else {
+                            pool.release_staged(old);
+                        }
+                    }
+                }
+            }
+            1 => {
+                if let Some(prev) = pool.take_active() {
+                    assert!(usize::from(prev) < CAP);
+                    staged_count -= 1;
+                    if kani::any() {
+                        pool.release_staged(prev);
+                    } else {
+                        pool.submit_staged(prev);
+                    }
+                }
+            }
+            2 => {
+                let probe_id: u16 = kani::any();
+                kani::assume(probe_id <= CAP as u16);
+                let was_in_flight = pool.is_in_flight(probe_id);
+                assert_eq!(pool.complete_in_flight(probe_id), was_in_flight);
+                if !was_in_flight {
+                    saw_double_flight_rejected = true;
+                }
+            }
+            3 => {
+                let probe_id: u16 = kani::any();
+                kani::assume(probe_id <= CAP as u16);
+                let was_in_flight = pool.is_in_flight(probe_id);
+                assert_eq!(pool.defer_would_block(probe_id), was_in_flight);
+                if !was_in_flight {
+                    saw_double_flight_rejected = true;
+                }
+            }
+            4 => {
+                let pending = pool.pending_retry_count();
+                let limit = if pending > 1 && kani::any() {
+                    1
+                } else if kani::any() {
+                    0
                 } else {
-                    pool.submit_staged(s1);
+                    CAP
+                };
+                if pending > limit {
+                    saw_short_drain = true;
+                }
+                let count = pool.drain_pending_retries_into(&mut retry_scratch[..limit]);
+                assert!(count <= limit);
+                for i in 0..CAP {
+                    if i < count {
+                        let id = retry_scratch[i];
+                        assert!(usize::from(id) < CAP);
+                        if kani::any() {
+                            pool.release_pending_retry(id);
+                        } else {
+                            pool.resubmit_pending_retry(id);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(id) = pool.acquire_staged() {
+                    pool.submit_staged(id);
                 }
             }
         }
-        1 => {
-            let prev = pool.take_active().expect("s0 active");
-            if kani::any() {
-                pool.release_staged(prev);
-            } else {
-                pool.submit_staged(prev);
-            }
-            if kani::any() {
-                let s1 = pool.acquire_staged().expect("free slot");
-                pool.submit_staged(s1);
-            }
-        }
-        _ => {
-            let s1 = pool.acquire_staged().expect("slot 1 available");
-            pool.submit_staged(s1);
-        }
-    }
-    pool.check_invariants();
-
-    // Phase 2: exercise CQE completion (including duplicate CQE rejection),
-    // WouldBlock deferral, and pending-retry drain.
-    let probe_id: u16 = kani::any();
-    kani::assume(probe_id < 3);
-    let was_in_flight = pool.is_in_flight(probe_id);
-    if kani::any() {
-        assert_eq!(pool.complete_in_flight(probe_id), was_in_flight);
-        assert!(!pool.complete_in_flight(probe_id));
-    } else {
-        assert_eq!(pool.defer_would_block(probe_id), was_in_flight);
         pool.check_invariants();
-        let count = pool.drain_pending_retries_into(&mut retry_scratch);
-        for i in 0..2 {
-            if i < count {
-                let id = retry_scratch[i];
-                if kani::any() {
-                    pool.release_pending_retry(id);
-                } else {
-                    pool.resubmit_pending_retry(id);
-                }
-            }
+        assert_eq!(pool.free_len() + staged_count + pool.in_flight_count(), CAP);
+        assert_eq!(
+            pool.in_flight_count(),
+            pool.kernel_in_flight_count() + pool.pending_retry_count()
+        );
+    }
+
+    if let Some(active) = pool.take_active() {
+        pool.release_staged(active);
+        staged_count -= 1;
+    }
+    let count = pool.drain_pending_retries_into(&mut retry_scratch);
+    for i in 0..CAP {
+        if i < count {
+            pool.release_pending_retry(retry_scratch[i]);
         }
     }
+    for id in 0..CAP as u16 {
+        let _ = pool.complete_in_flight(id);
+    }
     pool.check_invariants();
-    assert!(pool.free_len() + pool.in_flight_count() <= 2);
+    if staged_count == 0 && pool.free_len() == CAP && !pool.has_busy_slots() {
+        saw_clean_drain = true;
+    }
+    assert!(saw_clean_drain);
+    kani::cover!(saw_active_replace, "replaced active staged slot");
+    kani::cover!(saw_short_drain, "short-slice retry drain preserved tail");
+    kani::cover!(
+        saw_double_flight_rejected,
+        "rejected invalid/duplicate completion or defer"
+    );
 }
 
 #[kani::proof]

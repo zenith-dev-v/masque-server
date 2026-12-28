@@ -842,6 +842,59 @@ fn check_config_rejects_an_unknown_congestion_controller() {
 }
 
 #[test]
+fn check_config_validates_quic_pacing_rate_and_icw() {
+    let dir = TempDir::new();
+    let (cert_path, key_path) = write_server_identity(dir.path());
+    let config_path = dir.path().join("masque.toml");
+    let run = |extra: &str, cc: &str| {
+        let mut text = config_text("127.0.0.1:8449".parse().unwrap(), &cert_path, &key_path, cc);
+        text = text.replace(
+            &format!("cc_algorithm = \"{cc}\""),
+            &format!("cc_algorithm = \"{cc}\"\n{extra}"),
+        );
+        std::fs::write(&config_path, text).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_masque-server"))
+            .arg("--config")
+            .arg(&config_path)
+            .arg("check-config")
+            .output()
+            .unwrap()
+    };
+
+    let ok = run("max_pacing_rate_mbps = 1000", "bbr2");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let wrong_cc = run("max_pacing_rate_mbps = 1000", "cubic");
+    assert!(!wrong_cc.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_cc.stderr).contains("quic.max_pacing_rate_mbps requires"),
+        "unexpected diagnostic: {}",
+        String::from_utf8_lossy(&wrong_cc.stderr)
+    );
+
+    let too_high = run("max_pacing_rate_mbps = 1000001", "bbr2");
+    assert!(!too_high.status.success());
+    assert!(
+        String::from_utf8_lossy(&too_high.stderr).contains("must not exceed 1000000"),
+        "unexpected diagnostic: {}",
+        String::from_utf8_lossy(&too_high.stderr)
+    );
+
+    let zero_icw = run("initial_congestion_window_packets = 0", "bbr2");
+    assert!(!zero_icw.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_icw.stderr)
+            .contains("quic.initial_congestion_window_packets must be at least 1"),
+        "unexpected diagnostic: {}",
+        String::from_utf8_lossy(&zero_icw.stderr)
+    );
+}
+
+#[test]
 fn status_reports_valid_and_invalid_disk_configuration() {
     let dir = TempDir::new();
     let (cert, key) = write_server_identity(dir.path());

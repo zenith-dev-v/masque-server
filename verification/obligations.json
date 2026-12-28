@@ -875,7 +875,10 @@
         "shard_uring_loopback_recv_multi_send_and_timeout",
         "shard_uring_target_recv_cancel_guard_ignores_stale_generation",
         "send_pool_bookkeeping_conserves_slots_across_randomized_traces",
-        "target_recv_table_conserves_slots_and_blocks_stale_tokens"
+        "target_recv_table_conserves_slots_and_blocks_stale_tokens",
+        "dst_io_uring_send_pool_and_target_recv_chaos_64_seeds",
+        "dst_io_uring_buf_ring_layout_and_codec_bounds",
+        "dst_io_uring_drain_pending_retries_short_scratch_preserves_tail"
       ],
       "evidence": [
         "uring_user_data_roundtrip_and_disjoint",
@@ -883,7 +886,7 @@
         "uring_send_pool_slot_conservation",
         "uring_target_recv_generation_and_lifecycle"
       ],
-      "scope": "Kani proves layout/indexing bounds for production ring sizes {64, 128, 512} and 64B-aligned strides, 2-phase symbolic transitions on 2-slot SendPoolBookkeeping, and generation/ABA isolation on TargetRecvSlotState; 1024-step randomized unit traces check SendPoolBookkeeping and TargetRecvTable slot conservation, and Linux loopback unit tests exercise real kernel PBUF_RING and RecvMsgMulti syscalls."
+      "scope": "Kani proves layout/indexing bounds for production ring sizes {64, 128, 512} and 64B-aligned strides, 4-step symbolic transitions on 2-slot SendPoolBookkeeping (including short-slice retry draining preserving tail slots), and generation/ABA isolation on TargetRecvSlotState; a 64-seed x 400-step Sans-IO DST suite plus 1024-step randomized unit traces check SendPoolBookkeeping and TargetRecvTable slot conservation, and Linux loopback unit tests exercise real kernel PBUF_RING and RecvMsgMulti syscalls."
     },
     {
       "id": "uring.teardown-reclaim",

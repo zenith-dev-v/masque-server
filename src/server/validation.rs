@@ -447,6 +447,24 @@ pub(super) fn validate_server_config(
             MAX_QUIC_STREAM_WINDOW
         );
     }
+    if config.quic.initial_congestion_window_packets == 0 {
+        anyhow::bail!("quic.initial_congestion_window_packets must be at least 1");
+    }
+    if let Some(rate) = config.quic.max_pacing_rate_mbps {
+        if rate.get() > 1_000_000 {
+            anyhow::bail!("quic.max_pacing_rate_mbps ({rate}) must not exceed 1000000");
+        }
+        if !matches!(
+            config.quic.cc_algorithm.as_str(),
+            "bbr" | "bbr2" | "bbr2_gcongestion"
+        ) {
+            anyhow::bail!(
+                "quic.max_pacing_rate_mbps requires quic.cc_algorithm to be bbr, bbr2, or bbr2_gcongestion (got {:?})",
+                config.quic.cc_algorithm
+            );
+        }
+    }
+
     ensure_range(
         "quic.initial_max_streams_bidi",
         config.quic.initial_max_streams_bidi,
@@ -892,6 +910,9 @@ pub(super) fn build_quic_config(
         })?;
     quic_config
         .set_initial_congestion_window_packets(config.quic.initial_congestion_window_packets);
+    if let Some(rate) = config.quic.max_pacing_rate_mbps {
+        quic_config.set_max_pacing_rate(rate.get());
+    }
 
     if config.quic.enable_dgram {
         quic_config.enable_dgram(
