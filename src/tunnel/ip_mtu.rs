@@ -1419,4 +1419,278 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn dst_dplpmtud_migrated_probe_write_caps_and_ptb_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        const HARD_MAX: usize = 65_535;
+        let default_caps = [1000usize, 1200, 1328, 1450, 1500];
+        let dcid_lens = [8usize, 16, 20];
+        let hdr_lens = [2usize, 3, 4];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x1d4e_92b3_a7c5_60f1);
+            let max_probes = 1 + (rng.next_u64() as u8 % MAX_PMTUD_MAX_PROBES);
+            assert!(validate_pmtud_max_probes(max_probes));
+            let hard_us = IPV6_PMTUD_PROBE_WAIT_SECS * 1_000_000;
+            let mut validation = PathMtuValidation::DiscoveryDisabled;
+            let mut attempts = 0u8;
+            let mut now_us = 0u64;
+            let mut recheck_us = MIGRATED_PROBE_RECHECK_US;
+            let mut started_us = 0u64;
+
+            // PTB token bucket accounting state.
+            let mut tokens = PTB_BURST_TOKENS;
+            let mut carry_ms = 0u64;
+            let mut ptb_now_ms = 0u64;
+            let mut ptb_granted = 0u64;
+
+            for step in 0usize..250 {
+                // Random time jump (0, sub-interval, normal, or multi-second).
+                let delta_ms = match rng.next_u64() % 5 {
+                    0 => 0,
+                    1 => 1 + (rng.next_u64() % 20),
+                    2 => 20 + (rng.next_u64() % 250),
+                    3 => 500 + (rng.next_u64() % 3000),
+                    _ => rng.next_u64() % 100,
+                };
+                ptb_now_ms = ptb_now_ms.saturating_add(delta_ms);
+                let (allowed, next_tokens, next_carry) = ptb_limiter_step(
+                    tokens,
+                    carry_ms,
+                    delta_ms,
+                    PTB_BURST_TOKENS,
+                    PTB_REFILL_INTERVAL_MS,
+                );
+                tokens = next_tokens;
+                carry_ms = next_carry;
+                if allowed {
+                    ptb_granted += 1;
+                }
+                assert!(tokens <= PTB_BURST_TOKENS, "seed={seed} step={step}");
+                assert!(carry_ms < PTB_REFILL_INTERVAL_MS, "seed={seed} step={step}");
+                assert!(
+                    ptb_granted
+                        <= u64::from(PTB_BURST_TOKENS) + ptb_now_ms / PTB_REFILL_INTERVAL_MS,
+                    "seed={seed} step={step}"
+                );
+
+                // Randomly trigger migration or advance probe state.
+                if rng.next_u64() % 17 == 1 {
+                    let migrate_mode = rng.next_u64() % 4;
+                    validation = match migrate_mode {
+                        0 => PathMtuValidation::NativePmtud {
+                            confirmed: (rng.next_u64() & 1) == 1,
+                        },
+                        1 => PathMtuValidation::DiscoveryDisabled,
+                        _ => {
+                            attempts = 1;
+                            started_us = now_us;
+                            recheck_us = now_us.saturating_add(MIGRATED_PROBE_RECHECK_US);
+                            PathMtuValidation::MigratedUnverified
+                        }
+                    };
+                }
+
+                let default_cap = default_caps[rng.next_u64() as usize % default_caps.len()];
+                let dcid_len = dcid_lens[rng.next_u64() as usize % dcid_lens.len()];
+                let hdr_len = hdr_lens[rng.next_u64() as usize % hdr_lens.len()];
+                let dgram_max = match rng.next_u64() % 4 {
+                    0 => None,
+                    1 => Some(1150),
+                    2 => Some(1282),
+                    _ => Some(1400),
+                };
+                let front_probe = if matches!(validation, PathMtuValidation::MigratedUnverified)
+                    && (rng.next_u64() & 3) == 0
+                {
+                    Some(1320 + (rng.next_u64() as usize % 30))
+                } else {
+                    None
+                };
+
+                let caps = effective_quic_write_caps(
+                    default_cap,
+                    default_cap,
+                    HARD_MAX,
+                    validation,
+                    front_probe,
+                );
+                match validation {
+                    PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+                        if let Some(probe_cap) = front_probe {
+                            assert!(
+                                caps.write_cap
+                                    <= probe_cap.max(QUIC_MIN_UDP_PAYLOAD_SIZE).min(default_cap),
+                                "seed={seed} step={step}"
+                            );
+                            assert!(
+                                caps.fallback_cap <= probe_cap.max(QUIC_MIN_UDP_PAYLOAD_SIZE),
+                                "seed={seed} step={step}"
+                            );
+                        } else {
+                            assert!(
+                                caps.write_cap <= QUIC_MIN_UDP_PAYLOAD_SIZE.min(default_cap),
+                                "seed={seed} step={step}"
+                            );
+                            assert!(
+                                caps.fallback_cap <= QUIC_MIN_UDP_PAYLOAD_SIZE,
+                                "seed={seed} step={step}"
+                            );
+                        }
+                    }
+                    PathMtuValidation::MigratedVerified {
+                        verified_outer_mtu, ..
+                    } => {
+                        assert!(
+                            caps.write_cap <= verified_outer_mtu.min(default_cap),
+                            "seed={seed} step={step}"
+                        );
+                        assert!(
+                            caps.fallback_cap <= verified_outer_mtu,
+                            "seed={seed} step={step}"
+                        );
+                    }
+                    PathMtuValidation::DiscoveryDisabled
+                    | PathMtuValidation::NativePmtud { .. } => {}
+                }
+
+                // Verify forwarding MTU never exceeds verified/baseline bounds.
+                let fwd = validated_forwarding_h3_ip_mtu(
+                    dgram_max,
+                    Some(default_cap),
+                    dcid_len,
+                    hdr_len,
+                    validation,
+                );
+                if let Some(mtu) = fwd {
+                    match validation {
+                        PathMtuValidation::MigratedVerified {
+                            verified_inner_mtu,
+                            verified_outer_mtu,
+                        } => {
+                            let outer_inner =
+                                max_dgram_payload_for_outer_udp_cap(verified_outer_mtu, dcid_len)
+                                    .saturating_sub(hdr_len);
+                            assert!(
+                                mtu <= verified_inner_mtu.min(outer_inner),
+                                "seed={seed} step={step}"
+                            );
+                        }
+                        PathMtuValidation::MigratedUnverified
+                        | PathMtuValidation::MigratedFailed => {
+                            let baseline_inner = max_dgram_payload_for_outer_udp_cap(
+                                default_cap.min(QUIC_MIN_UDP_PAYLOAD_SIZE),
+                                dcid_len,
+                            )
+                            .saturating_sub(hdr_len);
+                            assert!(mtu <= baseline_inner, "seed={seed} step={step}");
+                        }
+                        PathMtuValidation::DiscoveryDisabled
+                        | PathMtuValidation::NativePmtud { .. } => {}
+                    }
+                }
+
+                // Check 3-state IPv6 classification invariants.
+                let status =
+                    classify_h3_ipv6_mtu(true, true, Some(1400), validation, Some(1400), false);
+                match validation {
+                    PathMtuValidation::MigratedUnverified => {
+                        assert_ne!(
+                            status,
+                            Ipv6MtuStatus::ConfirmedSufficient,
+                            "unverified migrated path must never classify ConfirmedSufficient"
+                        );
+                    }
+                    PathMtuValidation::MigratedFailed => {
+                        assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+                        assert!(should_abort_h3_ipv6_tunnel(true, true, Some(1199)));
+                    }
+                    _ => {}
+                }
+
+                // Drive migrated probe step and recheck deadline progression.
+                if matches!(validation, PathMtuValidation::MigratedUnverified) {
+                    let step_us = 5_000 + (rng.next_u64() % 1_200_000);
+                    now_us = now_us.saturating_add(step_us);
+                    let elapsed_us = now_us.saturating_sub(started_us);
+                    let cur_rel_us = recheck_us.saturating_sub(started_us);
+                    match advance_probe_recheck_deadline_us(
+                        elapsed_us,
+                        cur_rel_us,
+                        hard_us,
+                        MIGRATED_PROBE_RECHECK_US,
+                    ) {
+                        Some(next_rel_us) => {
+                            assert!(elapsed_us < next_rel_us && next_rel_us <= hard_us);
+                            recheck_us = started_us.saturating_add(next_rel_us);
+                        }
+                        None => {
+                            assert!(elapsed_us >= hard_us);
+                        }
+                    }
+
+                    let loss_window_ms = migrated_probe_loss_window_ms(
+                        10 + (rng.next_u64() % 80),
+                        20 + (rng.next_u64() % 150),
+                        5 + (rng.next_u64() % 40),
+                        25,
+                    );
+                    assert!(loss_window_ms >= MIGRATED_PROBE_CONFIRM_FLOOR_MS);
+
+                    let probe_wire_len = 1320u64 + (rng.next_u64() % 30);
+                    let probe_deadline_expired = elapsed_us >= hard_us;
+                    let outcome = evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                        attempts,
+                        max_probes,
+                        probe_wire_len,
+                        in_flight_before_ub: rng.next_u64() % 2000,
+                        sent_after: rng.next_u64() % 500,
+                        acked_since_before: rng.next_u64() % 3000,
+                        acked_since_send: rng.next_u64() % 3000,
+                        dgram_lost_increased: (rng.next_u64() % 5) == 1,
+                        path_lost_bytes_delta: if (rng.next_u64() % 5) == 1 {
+                            probe_wire_len
+                        } else {
+                            0
+                        },
+                        spurious_lost_increased: (rng.next_u64() % 7) == 1,
+                        pto_fired: (rng.next_u64() % 6) == 1,
+                        loss_window_elapsed: delta_ms >= loss_window_ms,
+                        quic_timeout_due: (rng.next_u64() % 6) == 1,
+                        probe_deadline_expired,
+                    });
+                    match outcome {
+                        MigratedProbeOutcome::Verified => {
+                            validation = PathMtuValidation::MigratedVerified {
+                                verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                                verified_outer_mtu: probe_wire_len as usize,
+                            };
+                        }
+                        MigratedProbeOutcome::Failed => {
+                            validation = PathMtuValidation::MigratedFailed;
+                        }
+                        MigratedProbeOutcome::ProbeLost => {
+                            if attempts >= max_probes {
+                                validation = PathMtuValidation::MigratedFailed;
+                            } else {
+                                attempts += 1;
+                            }
+                        }
+                        MigratedProbeOutcome::Pending => {}
+                    }
+                }
+            }
+        }
+    }
 }

@@ -256,4 +256,122 @@ mod tests {
         assert!(admission.try_rebind("::ffff:192.0.2.1".parse().unwrap()));
         assert_eq!(admission.source(), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
+
+    #[test]
+    fn dst_source_admission_multi_source_rebind_and_drop_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let caps = [1usize, 2, 3, 5];
+        let sources: [IpAddr; 8] = [
+            "192.0.2.1".parse().unwrap(),
+            "::ffff:192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            "::ffff:192.0.2.2".parse().unwrap(),
+            "192.0.2.3".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+            "2001:db8::3".parse().unwrap(),
+        ];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x73c9_2b15_e480_a6fd);
+            let max_per_ip = caps[rng.next_u64() as usize % caps.len()];
+            let limiter = SourceAdmissionLimiter::new(max_per_ip);
+            let mut slots: Vec<Option<SourceAdmission>> = (0..24).map(|_| None).collect();
+            let mut counts: std::collections::BTreeMap<IpAddr, usize> =
+                std::collections::BTreeMap::new();
+
+            for step in 0usize..350 {
+                let slot = rng.next_u64() as usize % slots.len();
+                let raw = sources[rng.next_u64() as usize % sources.len()];
+                let canon = raw.to_canonical();
+
+                match rng.next_u64() % 4 {
+                    0 | 1 => {
+                        if slots[slot].is_none() {
+                            let cur = counts.get(&canon).copied().unwrap_or(0);
+                            let res = limiter.try_acquire(raw);
+                            assert_eq!(res.is_some(), cur < max_per_ip, "seed={seed} step={step}");
+                            if let Some(adm) = res {
+                                assert_eq!(adm.source(), canon);
+                                slots[slot] = Some(adm);
+                                *counts.entry(canon).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    2 => {
+                        if let Some(adm) = slots[slot].as_mut() {
+                            let old = adm.source();
+                            let ok = adm.try_rebind(raw);
+                            if canon == old {
+                                assert!(ok, "seed={seed} step={step}");
+                                assert_eq!(adm.source(), old);
+                            } else {
+                                let dst_cur = counts.get(&canon).copied().unwrap_or(0);
+                                assert_eq!(ok, dst_cur < max_per_ip, "seed={seed} step={step}");
+                                if ok {
+                                    assert_eq!(adm.source(), canon);
+                                    let old_c = counts.get_mut(&old).unwrap();
+                                    *old_c -= 1;
+                                    if *old_c == 0 {
+                                        counts.remove(&old);
+                                    }
+                                    *counts.entry(canon).or_insert(0) += 1;
+                                } else {
+                                    assert_eq!(adm.source(), old);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(adm) = slots[slot].take() {
+                            let old = adm.source();
+                            drop(adm);
+                            let old_c = counts.get_mut(&old).unwrap();
+                            *old_c -= 1;
+                            if *old_c == 0 {
+                                counts.remove(&old);
+                            }
+                        }
+                    }
+                }
+
+                for &c in counts.values() {
+                    assert!(c <= max_per_ip, "seed={seed} step={step}");
+                }
+                let mut observed: std::collections::BTreeMap<IpAddr, usize> =
+                    std::collections::BTreeMap::new();
+                for adm in slots.iter().flatten() {
+                    *observed.entry(adm.source()).or_insert(0) += 1;
+                }
+                assert_eq!(observed, counts, "seed={seed} step={step}");
+            }
+
+            slots.clear();
+            let canonical_sources: [IpAddr; 6] = [
+                "192.0.2.1".parse().unwrap(),
+                "192.0.2.2".parse().unwrap(),
+                "192.0.2.3".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                "2001:db8::2".parse().unwrap(),
+                "2001:db8::3".parse().unwrap(),
+            ];
+            for ip in canonical_sources {
+                let mut held = Vec::with_capacity(max_per_ip);
+                for _ in 0..max_per_ip {
+                    held.push(limiter.try_acquire(ip).expect("full capacity restored"));
+                }
+                assert!(limiter.try_acquire(ip).is_none());
+            }
+        }
+    }
 }

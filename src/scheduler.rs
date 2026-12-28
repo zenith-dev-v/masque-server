@@ -493,4 +493,98 @@ mod differential {
             }
         }
     }
+
+    #[test]
+    fn dst_deadline_queue_and_dirty_set_large_scale_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x8d72_04cb_f5e1_39a6);
+            let mut queue = DeadlineQueue::<u32>::default();
+            let mut deadlines = std::collections::BTreeMap::<u64, u32>::new();
+            let mut dirty = DirtySet::default();
+            let mut round_seen = std::collections::BTreeSet::<u64>::new();
+            let mut round_pending = std::collections::VecDeque::<u64>::new();
+            let mut taken = Vec::new();
+
+            for step in 0usize..500 {
+                let id = rng.next_u64() % 128;
+                let at = (rng.next_u64() % 64) as u32;
+                match rng.next_u64() % 10 {
+                    0..=3 => {
+                        queue.schedule(id, at);
+                        deadlines.insert(id, at);
+                    }
+                    4 => {
+                        queue.cancel(id);
+                        deadlines.remove(&id);
+                    }
+                    5 => {
+                        let mut expected: Vec<(u32, u64)> = deadlines
+                            .iter()
+                            .filter(|(_, d)| **d <= at)
+                            .map(|(&k, &d)| (d, k))
+                            .collect();
+                        expected.sort();
+                        for &(_, k) in &expected {
+                            deadlines.remove(&k);
+                        }
+                        let mut actual = Vec::new();
+                        queue.expire(at, |k, d| actual.push((d, k)));
+                        assert_eq!(actual, expected, "seed={seed} step={step}");
+                    }
+                    6 | 7 => {
+                        dirty.mark(id);
+                        if round_seen.insert(id) {
+                            round_pending.push_back(id);
+                        }
+                    }
+                    8 => {
+                        taken.clear();
+                        dirty.take_into(&mut taken);
+                        let expected: Vec<u64> = round_pending.drain(..).collect();
+                        assert_eq!(taken, expected, "seed={seed} step={step}");
+                    }
+                    _ => {
+                        dirty.end_round();
+                        round_seen.clear();
+                        round_pending.clear();
+                    }
+                }
+
+                let next = deadlines.iter().map(|(&k, &d)| (d, k)).min();
+                assert_eq!(
+                    queue.next_wakeup(),
+                    next.map(|(d, k)| (k, d)),
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(queue.heap.len(), deadlines.len(), "seed={seed} step={step}");
+                assert_eq!(
+                    queue.positions.len(),
+                    deadlines.len(),
+                    "seed={seed} step={step}"
+                );
+                for (pos, timer) in queue.heap.iter().enumerate() {
+                    assert_eq!(queue.positions.get(&timer.index), Some(&pos));
+                    if pos > 0 {
+                        let parent = (pos - 1) / 2;
+                        let p = &queue.heap[parent];
+                        assert!(
+                            (p.at, p.index) <= (timer.at, timer.index),
+                            "seed={seed} step={step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

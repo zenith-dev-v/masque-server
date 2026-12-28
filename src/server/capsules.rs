@@ -1122,6 +1122,271 @@ mod tests {
         client.purge_bound_udp_context_output(4, 2);
         assert_eq!(client.quic.dgram_send_queue_len(), 0);
     }
+
+    #[test]
+    fn dst_h3_multi_stream_capsule_budgets_fin_and_close_purge_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        struct StreamOracle {
+            queue: VecDeque<(usize, Option<u64>)>,
+            bytes: usize,
+            offset: usize,
+            finished: bool,
+            is_bind: bool,
+        }
+
+        let payload_lens = [0usize, 1, 16, 128, 1200, 4096];
+        let cids = [2u64, 4, 6];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x3b8f_4e21_c6a9_0d75);
+            let mut client = client();
+            let budget = crate::tunnel::udp::EarlyUdpBudget::default();
+            let mut oracle: std::collections::BTreeMap<u64, StreamOracle> =
+                std::collections::BTreeMap::new();
+            let mut total_bytes = 0usize;
+            let mut total_packets = 0usize;
+            let mut early_total = 0usize;
+
+            for step in 0usize..300 {
+                let sid = (rng.next_u64() % 12) * 4;
+                match rng.next_u64() % 10 {
+                    0 | 1 => {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = oracle.entry(sid)
+                        {
+                            let kind = rng.next_u64() % 3;
+                            let (stream, is_bind) = match kind {
+                                0 => {
+                                    let mut early = EarlyUdpDatagrams::new(budget.clone());
+                                    let early_len = payload_lens
+                                        [rng.next_u64() as usize % (payload_lens.len() - 1)];
+                                    if early_total + early_len <= 64 * 1024
+                                        && early.push(&vec![0x5a; early_len])
+                                    {
+                                        early_total += early_len;
+                                    }
+                                    (CapsuleStream::new_udp(MAX_UDP_PAYLOAD, early), false)
+                                }
+                                1 => {
+                                    let mut early = EarlyUdpDatagrams::new(budget.clone());
+                                    let early_len = payload_lens
+                                        [rng.next_u64() as usize % (payload_lens.len() - 1)];
+                                    if early_total + early_len <= 64 * 1024
+                                        && early.push(&vec![0x6b; early_len])
+                                    {
+                                        early_total += early_len;
+                                    }
+                                    (CapsuleStream::new_udp_bind(MAX_UDP_PAYLOAD, early), true)
+                                }
+                                _ => (CapsuleStream::new_ip(1280), false),
+                            };
+                            client.capsule_streams.insert(sid, stream);
+                            slot.insert(StreamOracle {
+                                queue: VecDeque::new(),
+                                bytes: 0,
+                                offset: 0,
+                                finished: false,
+                                is_bind,
+                            });
+                        }
+                    }
+                    2 => {
+                        if let Some(st) = oracle.get_mut(&sid) {
+                            let len = 1 + (rng.next_u64() as usize % 64);
+                            let ok = client.queue_capsule_bytes(sid, vec![0x12; len]);
+                            let expect = !st.finished
+                                && st.bytes + len <= MAX_STREAM_SEND_BYTES
+                                && total_bytes + len <= MAX_CONNECTION_SEND_BYTES
+                                && st.queue.len() < MAX_STREAM_SEND_PACKETS
+                                && total_packets < MAX_CONNECTION_SEND_PACKETS;
+                            assert_eq!(ok, expect, "seed={seed} step={step}");
+                            if ok {
+                                st.queue.push_back((len, None));
+                                st.bytes += len;
+                                total_bytes += len;
+                                total_packets += 1;
+                            }
+                        }
+                    }
+                    3 | 4 => {
+                        if let Some(st) = oracle.get_mut(&sid) {
+                            let len = payload_lens[rng.next_u64() as usize % payload_lens.len()];
+                            let payload = vec![0x42; len];
+                            if st.is_bind {
+                                let cid = cids[rng.next_u64() as usize % cids.len()];
+                                let ok =
+                                    client.queue_bound_datagram_capsule(sid, cid, None, &payload);
+                                if ok {
+                                    let entry_len = client.capsule_streams[&sid]
+                                        .send
+                                        .back()
+                                        .unwrap()
+                                        .bytes
+                                        .len();
+                                    st.queue.push_back((entry_len, Some(cid)));
+                                    st.bytes += entry_len;
+                                    total_bytes += entry_len;
+                                    total_packets += 1;
+                                } else {
+                                    assert!(
+                                        st.finished
+                                            || st.bytes + len + 18 > MAX_STREAM_SEND_BYTES
+                                            || total_bytes + len + 18 > MAX_CONNECTION_SEND_BYTES
+                                            || st.queue.len() >= MAX_STREAM_SEND_PACKETS - 8
+                                            || total_packets >= MAX_CONNECTION_SEND_PACKETS - 16,
+                                        "seed={seed} step={step}: unexpected bound reject"
+                                    );
+                                }
+                            } else {
+                                let ok = client.queue_datagram_capsule(sid, &payload);
+                                if ok {
+                                    let entry_len = client.capsule_streams[&sid]
+                                        .send
+                                        .back()
+                                        .unwrap()
+                                        .bytes
+                                        .len();
+                                    st.queue.push_back((entry_len, None));
+                                    st.bytes += entry_len;
+                                    total_bytes += entry_len;
+                                    total_packets += 1;
+                                } else {
+                                    assert!(
+                                        st.finished
+                                            || st.bytes + len + 17 > MAX_STREAM_SEND_BYTES
+                                            || total_bytes + len + 17 > MAX_CONNECTION_SEND_BYTES
+                                            || st.queue.len() >= MAX_STREAM_SEND_PACKETS
+                                            || total_packets >= MAX_CONNECTION_SEND_PACKETS,
+                                        "seed={seed} step={step}: unexpected datagram reject"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    5 | 6 => {
+                        // Simulate partial write or full front drain (mirroring flush_capsule_output).
+                        if let Some(st) = oracle.get_mut(&sid)
+                            && let Some(&(front_len, _)) = st.queue.front()
+                        {
+                            let stream = client.capsule_streams.get_mut(&sid).unwrap();
+                            let remain = front_len - st.offset;
+                            if remain > 1 && (rng.next_u64() & 1) == 1 {
+                                let wrote = 1 + (rng.next_u64() as usize % (remain - 1));
+                                st.offset += wrote;
+                                stream.offset = st.offset;
+                            } else {
+                                st.queue.pop_front();
+                                st.bytes -= front_len;
+                                st.offset = 0;
+                                total_bytes -= front_len;
+                                total_packets -= 1;
+                                stream.send.pop_front();
+                                stream.bytes -= front_len;
+                                stream.offset = 0;
+                                client.capsule_send_bytes -= front_len;
+                                client.capsule_send_packets -= 1;
+                                if stream.send.is_empty() {
+                                    client.capsule_writable.remove(&sid);
+                                }
+                            }
+                        }
+                    }
+                    7 => {
+                        if let Some(st) = oracle.get_mut(&sid) {
+                            let cid = cids[rng.next_u64() as usize % cids.len()];
+                            let front_offset = st.offset;
+                            client.purge_bound_udp_context_output(sid, cid);
+                            let mut idx = 0usize;
+                            st.queue.retain(|&(entry_len, entry_cid)| {
+                                let purge =
+                                    should_purge_queued_capsule(idx, front_offset, entry_cid, cid);
+                                idx += 1;
+                                if purge {
+                                    st.bytes -= entry_len;
+                                    total_bytes -= entry_len;
+                                    total_packets -= 1;
+                                }
+                                !purge
+                            });
+                            if st.queue.is_empty() {
+                                st.offset = 0;
+                            }
+                        }
+                    }
+                    8 => {
+                        if let Some(st) = oracle.get_mut(&sid) {
+                            let was_finished = st.finished;
+                            let finished_count = client.finished_capsules.len();
+                            client.mark_capsule_finished(sid);
+                            st.finished = true;
+                            if was_finished {
+                                assert_eq!(client.finished_capsules.len(), finished_count);
+                            } else {
+                                assert_eq!(client.finished_capsules.len(), finished_count + 1);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(st) = oracle.remove(&sid) {
+                            let early_bytes = client.capsule_streams[&sid]
+                                .early_udp_datagrams
+                                .as_ref()
+                                .map_or(0, EarlyUdpDatagrams::bytes);
+                            client.remove_capsule_stream(sid);
+                            total_bytes -= st.bytes;
+                            total_packets -= st.queue.len();
+                            early_total -= early_bytes;
+                            assert!(!client.capsule_writable.contains(&sid));
+                            assert!(!client.capsule_readable.contains(&sid));
+                            assert!(!client.capsule_read_resumes.contains(&sid));
+                            assert!(!client.finished_capsules.contains(&sid));
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    client.capsule_send_bytes, total_bytes,
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(
+                    client.capsule_send_packets, total_packets,
+                    "seed={seed} step={step}"
+                );
+                assert!(total_bytes <= MAX_CONNECTION_SEND_BYTES);
+                assert!(total_packets <= MAX_CONNECTION_SEND_PACKETS);
+                for (&id, st) in &oracle {
+                    let stream = &client.capsule_streams[&id];
+                    assert_eq!(stream.bytes, st.bytes, "seed={seed} step={step} sid={id}");
+                    assert_eq!(
+                        stream.send.len(),
+                        st.queue.len(),
+                        "seed={seed} step={step} sid={id}"
+                    );
+                    assert_eq!(stream.offset, st.offset, "seed={seed} step={step} sid={id}");
+                }
+            }
+
+            let remaining: Vec<u64> = oracle.keys().copied().collect();
+            for sid in remaining {
+                client.remove_capsule_stream(sid);
+            }
+            assert_eq!(client.capsule_send_bytes, 0, "seed={seed}");
+            assert_eq!(client.capsule_send_packets, 0, "seed={seed}");
+            assert!(client.capsule_writable.is_empty(), "seed={seed}");
+            assert!(client.finished_capsules.is_empty(), "seed={seed}");
+            let mut probe = EarlyUdpDatagrams::new(budget);
+            assert!(probe.push(&vec![0; 64 * 1024]), "seed={seed}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1149,4 +1149,327 @@ mod tests {
         assert_eq!(table.on_compression_close(2), CloseOutcome::Closed);
         assert!(!table.is_context_active(2));
     }
+
+    #[test]
+    fn dst_udp_bind_context_table_chaos_oracle_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let max_ctx_choices = [1usize, 2, 4, 8, 16];
+        let max_seen_choices = [4usize, 12, 32, 64];
+        let peers_v4 = [
+            v4_peer(1, 5001),
+            v4_peer(2, 5002),
+            v4_peer(3, 5003),
+            v4_peer(4, 5004),
+            v4_peer(5, 5005),
+        ];
+        let peers_v6 = [
+            SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::1".parse().unwrap(),
+                6001,
+                0,
+                0,
+            )),
+            SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::2".parse().unwrap(),
+                6002,
+                0,
+                0,
+            )),
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
+                5001,
+                0,
+                0,
+            )),
+        ];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x4f1b_a29d_73e8_c610);
+            let max_contexts = max_ctx_choices[rng.next_u64() as usize % max_ctx_choices.len()];
+            let max_seen_ids = max_seen_choices[rng.next_u64() as usize % max_seen_choices.len()];
+            let initial_c0 = if (rng.next_u64() & 1) == 1 {
+                Some(peers_v4[0])
+            } else {
+                None
+            };
+            let mut table = UdpBindContextTable::new(initial_c0, max_contexts, max_seen_ids);
+
+            let mut oracle_active: Vec<(u64, ActiveContext)> = Vec::new();
+            let mut oracle_seen: std::collections::BTreeMap<u64, ClientIdState> =
+                std::collections::BTreeMap::new();
+            let mut next_even = 2u64;
+
+            for step in 0usize..400 {
+                let policy_allows = |addr: SocketAddr| -> bool {
+                    match addr {
+                        SocketAddr::V4(v4) => v4.ip().octets()[3] != 5,
+                        SocketAddr::V6(_) => true,
+                    }
+                };
+                let allow_v4 = (rng.next_u64() % 5) != 1;
+                let allow_v6 = (rng.next_u64() % 5) != 1;
+                let family_supported = |is_v4: bool| if is_v4 { allow_v4 } else { allow_v6 };
+
+                match rng.next_u64() % 10 {
+                    0..=3 => {
+                        let cid = match rng.next_u64() % 7 {
+                            0 => 0,
+                            1 => next_even.saturating_add(1), // odd
+                            2 if !oracle_seen.is_empty() => {
+                                let idx = rng.next_u64() as usize % oracle_seen.len();
+                                *oracle_seen.keys().nth(idx).unwrap()
+                            }
+                            _ => {
+                                let c = next_even;
+                                next_even += 2;
+                                c
+                            }
+                        };
+                        let target = match rng.next_u64() % 6 {
+                            0 => AssignTarget::Uncompressed,
+                            1..=3 => {
+                                let p = peers_v4[rng.next_u64() as usize % peers_v4.len()];
+                                let SocketAddr::V4(v4) = p else {
+                                    unreachable!()
+                                };
+                                AssignTarget::V4(*v4.ip(), v4.port())
+                            }
+                            _ => {
+                                let p = peers_v6[rng.next_u64() as usize % peers_v6.len()];
+                                let SocketAddr::V6(v6) = p else {
+                                    unreachable!()
+                                };
+                                AssignTarget::V6(*v6.ip(), v6.port())
+                            }
+                        };
+
+                        let expected = if cid == 0
+                            || (cid & 1) != 0
+                            || oracle_seen.contains_key(&cid)
+                            || oracle_seen.len() >= max_seen_ids
+                        {
+                            AssignOutcome::AbortStream
+                        } else {
+                            let req = match target {
+                                AssignTarget::Uncompressed => {
+                                    if oracle_active
+                                        .iter()
+                                        .any(|(_, k)| matches!(k, ActiveContext::Uncompressed))
+                                    {
+                                        None
+                                    } else {
+                                        Some(Ok(ActiveContext::Uncompressed))
+                                    }
+                                }
+                                AssignTarget::V4(ip, port) => {
+                                    let p = canonical_socket_addr(SocketAddr::V4(
+                                        SocketAddrV4::new(ip, port),
+                                    ));
+                                    if initial_c0 == Some(p)
+                                        || oracle_active
+                                            .iter()
+                                            .any(|(_, k)| *k == ActiveContext::Compressed(p))
+                                    {
+                                        None
+                                    } else {
+                                        Some(Ok(ActiveContext::Compressed(p)))
+                                    }
+                                }
+                                AssignTarget::V6(ip, port) => {
+                                    if ip.to_ipv4_mapped().is_some() {
+                                        Some(Err(()))
+                                    } else {
+                                        let p = canonical_socket_addr(SocketAddr::V6(
+                                            SocketAddrV6::new(ip, port, 0, 0),
+                                        ));
+                                        if initial_c0 == Some(p)
+                                            || oracle_active
+                                                .iter()
+                                                .any(|(_, k)| *k == ActiveContext::Compressed(p))
+                                        {
+                                            None
+                                        } else {
+                                            Some(Ok(ActiveContext::Compressed(p)))
+                                        }
+                                    }
+                                }
+                            };
+                            match req {
+                                None => AssignOutcome::AbortStream,
+                                Some(Err(())) => {
+                                    oracle_seen.insert(cid, ClientIdState::ProxyRejected);
+                                    AssignOutcome::CloseCapacityOrFamily(cid)
+                                }
+                                Some(Ok(kind)) => {
+                                    if oracle_active.len() >= max_contexts {
+                                        oracle_seen.insert(cid, ClientIdState::ProxyRejected);
+                                        AssignOutcome::CloseCapacityOrFamily(cid)
+                                    } else if let ActiveContext::Compressed(p) = kind {
+                                        if !is_valid_unicast_udp_peer(p)
+                                            || !family_supported(p.is_ipv4())
+                                        {
+                                            oracle_seen.insert(cid, ClientIdState::ProxyRejected);
+                                            AssignOutcome::CloseCapacityOrFamily(cid)
+                                        } else if !policy_allows(p) {
+                                            oracle_seen.insert(cid, ClientIdState::ProxyRejected);
+                                            AssignOutcome::ClosePolicy(cid)
+                                        } else {
+                                            oracle_seen.insert(cid, ClientIdState::Active);
+                                            oracle_active.push((cid, kind));
+                                            AssignOutcome::Ack(cid)
+                                        }
+                                    } else {
+                                        oracle_seen.insert(cid, ClientIdState::Active);
+                                        oracle_active.push((cid, kind));
+                                        AssignOutcome::Ack(cid)
+                                    }
+                                }
+                            }
+                        };
+
+                        let actual = table.on_compression_assign(
+                            AssignInput {
+                                context_id: cid,
+                                target,
+                            },
+                            policy_allows,
+                            family_supported,
+                        );
+                        assert_eq!(actual, expected, "seed={seed} step={step}");
+                        let reply_cap = usize::from((rng.next_u64() & 1) == 1);
+                        let after_cap = actual.with_reply_capacity(reply_cap);
+                        if reply_cap == 0 && !matches!(actual, AssignOutcome::AbortStream) {
+                            assert_eq!(after_cap, AssignOutcome::AbortStream);
+                        } else {
+                            assert_eq!(after_cap, actual);
+                        }
+                    }
+                    4 | 5 => {
+                        let cid = match rng.next_u64() % 5 {
+                            0 => 0,
+                            1 => 3,
+                            2 if !oracle_seen.is_empty() => {
+                                let idx = rng.next_u64() as usize % oracle_seen.len();
+                                *oracle_seen.keys().nth(idx).unwrap()
+                            }
+                            _ => next_even + 4,
+                        };
+                        let expected = if cid == 0 || (cid & 1) != 0 {
+                            CloseOutcome::AbortStream
+                        } else if let Some(state) = oracle_seen.get_mut(&cid) {
+                            if *state == ClientIdState::Active {
+                                *state = ClientIdState::Closed;
+                                oracle_active.retain(|(id, _)| *id != cid);
+                                CloseOutcome::Closed
+                            } else {
+                                *state = ClientIdState::Closed;
+                                CloseOutcome::AlreadyClosed
+                            }
+                        } else {
+                            CloseOutcome::AbortStream
+                        };
+                        assert_eq!(
+                            table.on_compression_close(cid),
+                            expected,
+                            "seed={seed} step={step}"
+                        );
+                    }
+                    6 => {
+                        assert_eq!(table.on_compression_ack(2), AckOutcome::AbortStream);
+                    }
+                    7 => {
+                        let cid = match rng.next_u64() % 4 {
+                            0 => 0,
+                            1 if !oracle_active.is_empty() => {
+                                oracle_active[rng.next_u64() as usize % oracle_active.len()].0
+                            }
+                            _ => 9998,
+                        };
+                        let payload_len = match rng.next_u64() % 3 {
+                            0 => 0,
+                            1 => 10,
+                            _ => 12, // exceeds max_udp_payload=10
+                        };
+                        let payload = vec![0x77; payload_len];
+                        let raw_peer = if (rng.next_u64() & 1) == 1 {
+                            peers_v4[rng.next_u64() as usize % peers_v4.len()]
+                        } else {
+                            peers_v6[rng.next_u64() as usize % peers_v6.len()]
+                        };
+                        let actual = table.resolve_egress(
+                            cid,
+                            &payload,
+                            10,
+                            |buf| Some((raw_peer, buf)),
+                            policy_allows,
+                            family_supported,
+                        );
+                        if (cid == 0 && initial_c0.is_none())
+                            || (payload_len > 10
+                                && (cid == 0 || oracle_active.iter().any(|(id, _)| *id == cid)))
+                        {
+                            assert_eq!(actual, EgressDecision::AbortStream);
+                        }
+                    }
+                    _ => {
+                        let raw_peer = if (rng.next_u64() & 1) == 1 {
+                            peers_v4[rng.next_u64() as usize % peers_v4.len()]
+                        } else {
+                            peers_v6[rng.next_u64() as usize % peers_v6.len()]
+                        };
+                        let peer = canonical_socket_addr(raw_peer);
+                        let expected = if !is_valid_unicast_udp_peer(peer) || !policy_allows(peer) {
+                            IngressDecision::DropPolicy
+                        } else if initial_c0 == Some(peer) {
+                            IngressDecision::ForwardCompressed { context_id: 0 }
+                        } else if let Some((id, _)) = oracle_active
+                            .iter()
+                            .find(|(_, k)| *k == ActiveContext::Compressed(peer))
+                        {
+                            IngressDecision::ForwardCompressed { context_id: *id }
+                        } else if let Some((id, _)) = oracle_active
+                            .iter()
+                            .find(|(_, k)| matches!(k, ActiveContext::Uncompressed))
+                        {
+                            IngressDecision::ForwardUncompressed {
+                                context_id: *id,
+                                peer,
+                            }
+                        } else {
+                            IngressDecision::DropNoContext
+                        };
+                        assert_eq!(
+                            table.resolve_ingress(raw_peer, policy_allows),
+                            expected,
+                            "seed={seed} step={step}"
+                        );
+                    }
+                }
+
+                // Structural invariants on every step.
+                assert_eq!(table.active_len(), oracle_active.len());
+                assert!(table.active_len() <= max_contexts);
+                assert_eq!(table.seen_len(), oracle_seen.len());
+                assert!(table.seen_len() <= max_seen_ids);
+                let mut compressed_targets = std::collections::BTreeSet::new();
+                for &(id, kind) in &oracle_active {
+                    assert!(table.has_context(id));
+                    assert!(table.is_context_active(id));
+                    if let ActiveContext::Compressed(p) = kind {
+                        assert!(compressed_targets.insert(p));
+                    }
+                }
+            }
+        }
+    }
 }
