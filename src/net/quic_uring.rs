@@ -48,6 +48,9 @@ const QUIC_SEND_SLOTS_PLAIN: usize = 512;
 const TARGET_SEND_SLOTS: usize = 512;
 const QUIC_FIXED_FD: u32 = 0;
 const WAKE_FIXED_FD: u32 = 1;
+// 64 bytes fits both UDP_GRO (CMSG_SPACE(u16) = 24 B) and SO_RXQ_OVFL
+// (CMSG_SPACE(u32) = 24 B) on 64-bit Linux without triggering MSG_CTRUNC.
+const RECV_CONTROL_WORDS: usize = 8;
 
 /// Lock-free `eventfd` wakeup bridge pairing a Tokio worker/channel producer
 /// with a blocking `io_uring` shard event loop via Dekker synchronization.
@@ -345,6 +348,7 @@ impl QuicSendSlot {
     ) -> bool {
         self.shared == shared
             && self.segment_size > 0
+            && packet_len > 0
             && self.segments < MAX_BATCH_PACKETS
             && self.from == info.from
             && self.to == info.to
@@ -707,7 +711,7 @@ impl ShardUring {
         }
 
         let control_len = if udp_gro {
-            size_of::<ControlBuffer>()
+            size_of::<ControlBuffer<RECV_CONTROL_WORDS>>()
         } else {
             0
         };
@@ -2274,8 +2278,10 @@ fn parse_recv_msg(
 
     let segment_size = if udp_gro && !msg_out.control_data().is_empty() {
         let control = msg_out.control_data();
-        let mut cmsg_buf = ControlBuffer::default();
-        let copy_len = control.len().min(size_of::<ControlBuffer>());
+        let mut cmsg_buf = ControlBuffer::<RECV_CONTROL_WORDS>::default();
+        let copy_len = control
+            .len()
+            .min(size_of::<ControlBuffer<RECV_CONTROL_WORDS>>());
         // SAFETY: `control` and `cmsg_buf` do not overlap and `copy_len` fits
         // inside `ControlBuffer`.
         unsafe {
@@ -3383,5 +3389,14 @@ mod tests {
         assert_eq!(uring_capped.quic_send_sqes(), 8);
         assert_eq!(uring_capped.quic_send_sqe_segments(), 16);
         assert_eq!(uring_capped.quic_send_sqe_max_segments(), 2);
+    }
+
+    #[test]
+    fn recv_control_buffer_fits_gro_and_rxq_ovfl_cmsgs() {
+        // SAFETY: CMSG_SPACE only computes layout for constant payload sizes.
+        let required = unsafe {
+            libc::CMSG_SPACE(size_of::<u16>() as _) + libc::CMSG_SPACE(size_of::<u32>() as _)
+        } as usize;
+        assert!(size_of::<ControlBuffer<RECV_CONTROL_WORDS>>() >= required);
     }
 }

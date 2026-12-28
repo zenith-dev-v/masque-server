@@ -16,6 +16,7 @@ pub(crate) const MAX_BATCH_PACKETS: usize = 64;
 pub(crate) const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
 #[cfg(target_os = "linux")]
 const CONTROL_WORDS: usize = 4;
+const INITIAL_SEND_ARENA_BYTES: usize = MAX_BATCH_PACKETS * 1500;
 
 /// A reusable receive batch. One kernel datagram can contain multiple logical
 /// datagrams when UDP GRO is enabled.
@@ -192,8 +193,12 @@ impl RecvPacketBatch {
 }
 
 /// Reusable outgoing storage. Each message is either one UDP datagram or a
-/// GSO aggregate containing equal-sized segments and an optional short tail.
+/// GSO aggregate containing equal-sized segments and an optional short tail,
+/// backed by a single contiguous arena to avoid per-message heap allocations
+/// and split-copy overhead.
 pub(crate) struct SendPacketBatch {
+    arena: Vec<u8>,
+    arena_used: usize,
     messages: Vec<SendMessage>,
     used: usize,
     group_start: usize,
@@ -203,8 +208,7 @@ pub(crate) struct SendPacketBatch {
 }
 
 struct SendMessage {
-    data: Vec<u8>,
-    len: usize,
+    range: std::ops::Range<usize>,
     segment_size: usize,
     segments: usize,
     from: SocketAddr,
@@ -214,8 +218,7 @@ struct SendMessage {
 impl SendMessage {
     fn empty() -> Self {
         Self {
-            data: Vec::new(),
-            len: 0,
+            range: 0..0,
             segment_size: 0,
             segments: 0,
             from: SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -223,33 +226,12 @@ impl SendMessage {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        &self.data[..self.len]
-    }
-
-    fn ensure_len(&mut self, needed: usize) {
-        if self.data.len() < needed {
-            self.data.resize(needed, 0);
-        }
-    }
-
-    fn reset(&mut self, packet: &[u8], info: quiche::SendInfo) {
-        self.ensure_len(packet.len());
-        self.data[..packet.len()].copy_from_slice(packet);
-        self.len = packet.len();
-        self.segment_size = packet.len();
+    fn reset_range(&mut self, range: std::ops::Range<usize>, info: quiche::SendInfo) {
+        self.segment_size = range.len();
+        self.range = range;
         self.segments = 1;
         self.from = info.from;
         self.to = info.to;
-    }
-
-    fn append(&mut self, packet: &[u8]) {
-        let start = self.len;
-        let end = start + packet.len();
-        self.ensure_len(end);
-        self.data[start..end].copy_from_slice(packet);
-        self.len = end;
-        self.segments += 1;
     }
 
     fn can_append(
@@ -258,19 +240,23 @@ impl SendMessage {
         info: quiche::SendInfo,
         aggregate_limit: usize,
     ) -> bool {
+        let len = self.range.len();
         self.segment_size > 0
+            && packet_len > 0
             && self.segments < MAX_BATCH_PACKETS
             && self.from == info.from
             && self.to == info.to
-            && self.len.is_multiple_of(self.segment_size)
+            && len.is_multiple_of(self.segment_size)
             && packet_len <= self.segment_size
-            && self.len + packet_len <= aggregate_limit
+            && len + packet_len <= aggregate_limit
     }
 }
 
 impl SendPacketBatch {
     pub(crate) fn new() -> Self {
         Self {
+            arena: vec![0; INITIAL_SEND_ARENA_BYTES],
+            arena_used: 0,
             messages: Vec::new(),
             used: 0,
             group_start: 0,
@@ -281,6 +267,7 @@ impl SendPacketBatch {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.arena_used = 0;
         self.used = 0;
         self.group_start = 0;
         self.shared = false;
@@ -306,8 +293,55 @@ impl SendPacketBatch {
         self.group_start = self.used;
     }
 
-    /// Serialize directly into the target GSO/send message buffer to avoid a
-    /// per-packet userspace copy when the packet is accepted for immediate send.
+    fn spare_mut(&mut self, min_len: usize) -> &mut [u8] {
+        let end = self.arena_used.saturating_add(min_len);
+        if end > self.arena.len() {
+            let grown = end.max(self.arena.len().saturating_mul(2));
+            self.arena.resize(grown, 0);
+        }
+        &mut self.arena[self.arena_used..self.arena_used + min_len]
+    }
+
+    fn spare_prefix(&self, len: usize) -> &[u8] {
+        &self.arena[self.arena_used..self.arena_used + len]
+    }
+
+    fn commit_spare(
+        &mut self,
+        len: usize,
+        info: quiche::SendInfo,
+        enable_gso: bool,
+        aggregate_limit: usize,
+    ) {
+        let aggregate_limit = aggregate_limit.max(len).min(udp_max_gso_payload());
+        let start = self.arena_used;
+        let end = start + len;
+        self.arena_used = end;
+
+        if enable_gso && self.used > self.group_start {
+            let last = &mut self.messages[self.used - 1];
+            if last.range.end == start && last.can_append(len, info, aggregate_limit) {
+                last.range.end = end;
+                last.segments += 1;
+                self.packet_count += 1;
+                self.byte_count += len;
+                return;
+            }
+        }
+
+        self.shared |= self.used != 0 && self.used == self.group_start;
+        if self.used == self.messages.len() {
+            self.messages.push(SendMessage::empty());
+        }
+        self.messages[self.used].reset_range(start..end, info);
+        self.used += 1;
+        self.packet_count += 1;
+        self.byte_count += len;
+    }
+
+    /// Serialize directly into the contiguous arena to avoid a per-packet
+    /// userspace copy when accepted for immediate send, validating GSO
+    /// coalescing against the actual written length rather than `write_cap`.
     pub(crate) fn try_write_in_place<E>(
         &mut self,
         write_cap: usize,
@@ -317,69 +351,12 @@ impl SendPacketBatch {
         accept: impl FnOnce(&[u8], quiche::SendInfo) -> bool,
     ) -> Result<(usize, bool), E> {
         let write_cap = write_cap.clamp(1, MAX_DATAGRAM_SIZE);
-        let max_aggregate = aggregate_limit.min(udp_max_gso_payload());
-
-        if enable_gso && self.used > self.group_start {
-            let last_idx = self.used - 1;
-            let can_try_append = {
-                let last = &self.messages[last_idx];
-                last.segment_size > 0
-                    && last.segments < MAX_BATCH_PACKETS
-                    && last.len.is_multiple_of(last.segment_size)
-                    && last.len < max_aggregate
-            };
-            if can_try_append {
-                let start = self.messages[last_idx].len;
-                self.messages[last_idx].ensure_len(start + write_cap);
-                let (write, info) =
-                    write_fn(&mut self.messages[last_idx].data[start..start + write_cap])?;
-                if !accept(&self.messages[last_idx].data[start..start + write], info) {
-                    return Ok((write, false));
-                }
-                let effective_limit = aggregate_limit.max(write).min(udp_max_gso_payload());
-                let can_commit = {
-                    let last = &mut self.messages[last_idx];
-                    if last.can_append(write, info, effective_limit) {
-                        last.len = start + write;
-                        last.segments += 1;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !can_commit {
-                    if self.used == self.messages.len() {
-                        self.messages.push(SendMessage::empty());
-                    }
-                    let (head, tail) = self.messages.split_at_mut(self.used);
-                    tail[0].reset(&head[last_idx].data[start..start + write], info);
-                    self.shared |= self.used != 0 && self.used == self.group_start;
-                    self.used += 1;
-                }
-                self.packet_count += 1;
-                self.byte_count += write;
-                return Ok((write, true));
-            }
-        }
-
-        if self.used == self.messages.len() {
-            self.messages.push(SendMessage::empty());
-        }
-        self.messages[self.used].ensure_len(write_cap);
-        let (write, info) = write_fn(&mut self.messages[self.used].data[..write_cap])?;
-        if !accept(&self.messages[self.used].data[..write], info) {
+        let spare = self.spare_mut(write_cap);
+        let (write, info) = write_fn(spare)?;
+        if !accept(self.spare_prefix(write), info) {
             return Ok((write, false));
         }
-        let slot = &mut self.messages[self.used];
-        slot.len = write;
-        slot.segment_size = write;
-        slot.segments = 1;
-        slot.from = info.from;
-        slot.to = info.to;
-        self.shared |= self.used != 0 && self.used == self.group_start;
-        self.used += 1;
-        self.packet_count += 1;
-        self.byte_count += write;
+        self.commit_spare(write, info, enable_gso, aggregate_limit);
         Ok((write, true))
     }
 
@@ -390,37 +367,29 @@ impl SendPacketBatch {
         enable_gso: bool,
         aggregate_limit: usize,
     ) {
-        let aggregate_limit = aggregate_limit.max(packet.len()).min(udp_max_gso_payload());
-
-        if enable_gso && self.used > self.group_start {
-            let last = &mut self.messages[self.used - 1];
-            if last.can_append(packet.len(), info, aggregate_limit) {
-                last.append(packet);
-                self.packet_count += 1;
-                self.byte_count += packet.len();
-                return;
-            }
-        }
-
-        self.shared |= self.used != 0 && self.used == self.group_start;
-        if self.used == self.messages.len() {
-            self.messages.push(SendMessage::empty());
-        }
-        self.messages[self.used].reset(packet, info);
-        self.used += 1;
-        self.packet_count += 1;
-        self.byte_count += packet.len();
+        let spare = self.spare_mut(packet.len());
+        spare.copy_from_slice(packet);
+        self.commit_spare(packet.len(), info, enable_gso, aggregate_limit);
     }
 
     fn active(&self) -> &[SendMessage] {
         &self.messages[..self.used]
     }
 
+    #[cfg(test)]
+    fn message_bytes(&self, index: usize) -> &[u8] {
+        &self.arena[self.active()[index].range.clone()]
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn for_each_packet(&self, mut visit: impl FnMut(&[u8], SocketAddr, SocketAddr)) {
         for message in self.active() {
+            if message.range.is_empty() {
+                visit(&[], message.from, message.to);
+                continue;
+            }
             let seg = message.segment_size.max(1);
-            for packet in message.bytes().chunks(seg) {
+            for packet in self.arena[message.range.clone()].chunks(seg) {
                 visit(packet, message.from, message.to);
             }
         }
@@ -782,16 +751,18 @@ impl QuicUdpSocket {
         use std::os::fd::AsRawFd;
         use tokio::io::Interest;
 
+        let arena = &batch.arena;
         let messages = batch.active();
         let mut sent = 0;
 
         while sent < messages.len() {
             let use_gso = self.udp_gso;
-            let result = match send_mmsg(self.socket.as_raw_fd(), &messages[sent..], use_gso) {
+            let result = match send_mmsg(self.socket.as_raw_fd(), arena, &messages[sent..], use_gso)
+            {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.socket
                         .async_io(Interest::WRITABLE, || {
-                            send_mmsg(self.socket.as_raw_fd(), &messages[sent..], use_gso)
+                            send_mmsg(self.socket.as_raw_fd(), arena, &messages[sent..], use_gso)
                         })
                         .await
                 }
@@ -814,13 +785,15 @@ impl QuicUdpSocket {
                     self.udp_gso = false;
                     tracing::warn!(%error, "UDP GSO unavailable, falling back to individual datagrams");
                     return self
-                        .send_individually(&messages[sent..], batch.shared)
+                        .send_individually(arena, &messages[sent..], batch.shared)
                         .await;
                 }
                 Err(error) if batch.shared => {
                     // sendmmsg has already reported the accepted prefix. A
                     // failed destination must not discard unrelated packets.
-                    let _ = self.send_individually(&messages[sent + 1..], true).await;
+                    let _ = self
+                        .send_individually(arena, &messages[sent + 1..], true)
+                        .await;
                     return Err(error);
                 }
                 Err(error) => return Err(error),
@@ -832,13 +805,33 @@ impl QuicUdpSocket {
 
     #[cfg(not(target_os = "linux"))]
     pub(crate) async fn send_batch(&mut self, batch: &SendPacketBatch) -> io::Result<()> {
-        self.send_individually(batch.active(), false).await
+        self.send_individually(&batch.arena, batch.active(), false)
+            .await
     }
 
-    async fn send_individually(&self, messages: &[SendMessage], shared: bool) -> io::Result<()> {
+    async fn send_individually(
+        &self,
+        arena: &[u8],
+        messages: &[SendMessage],
+        shared: bool,
+    ) -> io::Result<()> {
         let mut first_error = None;
         for message in messages {
-            for packet in message.bytes().chunks(message.segment_size) {
+            let payload = &arena[message.range.clone()];
+            if payload.is_empty() {
+                let error = match self.socket.send_to(&[], message.to).await {
+                    Ok(0) => continue,
+                    Ok(_) => io::Error::new(io::ErrorKind::WriteZero, "partial UDP datagram send"),
+                    Err(error) => error,
+                };
+                if !shared {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+                continue;
+            }
+            let seg = message.segment_size.max(1);
+            for packet in payload.chunks(seg) {
                 let error = match self.socket.send_to(packet, message.to).await {
                     Ok(written) if written == packet.len() => continue,
                     Ok(_) => io::Error::new(io::ErrorKind::WriteZero, "partial UDP datagram send"),
@@ -868,13 +861,31 @@ fn udp_max_gso_payload() -> usize {
 
 #[cfg(target_os = "linux")]
 #[repr(C, align(8))]
-#[derive(Clone, Copy, Default)]
-pub(super) struct ControlBuffer {
-    words: [usize; CONTROL_WORDS],
+#[derive(Clone, Copy)]
+pub(super) struct ControlBuffer<const WORDS: usize = CONTROL_WORDS> {
+    words: [usize; WORDS],
+}
+
+#[cfg(target_os = "linux")]
+impl<const WORDS: usize> Default for ControlBuffer<WORDS> {
+    fn default() -> Self {
+        Self { words: [0; WORDS] }
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl ControlBuffer {
+    /// Allocate a zeroed default-sized [`ControlBuffer`] containing a single
+    /// `IPPROTO_UDP` / `UDP_SEGMENT` control message without double-zeroing.
+    pub(super) fn udp_segment(segment_size: u16) -> (Self, usize) {
+        let mut buffer = Self::default();
+        let len = buffer.write_udp_segment_into_zeroed(segment_size);
+        (buffer, len)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<const WORDS: usize> ControlBuffer<WORDS> {
     pub(super) fn as_mut_ptr(&mut self) -> *mut usize {
         self.words.as_mut_ptr()
     }
@@ -883,20 +894,28 @@ impl ControlBuffer {
         std::mem::size_of_val(&self.words)
     }
 
-    pub(super) fn set_udp_segment(&mut self, segment_size: u16) -> usize {
-        self.words.fill(0);
-
-        // SAFETY: ControlBuffer is suitably aligned and large enough for one
-        // cmsghdr plus a u16 payload, as asserted by the test below.
+    fn write_udp_segment_into_zeroed(&mut self, segment_size: u16) -> usize {
+        // SAFETY: `CMSG_SPACE` only computes layout from a constant payload size.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) } as usize;
+        assert!(
+            self.len() >= space,
+            "ControlBuffer too small for UDP_SEGMENT control message"
+        );
+        // SAFETY: ControlBuffer is suitably aligned and verified above to hold
+        // one cmsghdr plus a u16 payload.
         unsafe {
             let header = self.as_mut_ptr().cast::<libc::cmsghdr>();
             (*header).cmsg_level = libc::IPPROTO_UDP;
             (*header).cmsg_type = libc::UDP_SEGMENT;
             (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as _) as _;
             libc::CMSG_DATA(header).cast::<u16>().write(segment_size);
-
-            libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) as usize
         }
+        space
+    }
+
+    pub(super) fn set_udp_segment(&mut self, segment_size: u16) -> usize {
+        self.words.fill(0);
+        self.write_udp_segment_into_zeroed(segment_size)
     }
 }
 
@@ -1063,21 +1082,24 @@ pub(super) fn socket_addr_to_raw(address: SocketAddr) -> (libc::sockaddr_storage
 #[cfg(target_os = "linux")]
 fn send_single_msg(
     fd: std::os::fd::RawFd,
+    arena: &[u8],
     message: &SendMessage,
     enable_gso: bool,
 ) -> io::Result<usize> {
+    use std::mem::MaybeUninit;
     use std::os::raw::c_void;
 
-    let payload = message.bytes();
+    let payload = &arena[message.range.clone()];
     let (mut address, address_len) = socket_addr_to_raw(message.to);
     let mut iovec = libc::iovec {
         iov_base: payload.as_ptr().cast_mut().cast::<c_void>(),
         iov_len: payload.len(),
     };
-    let mut control_storage = ControlBuffer::default();
+    let mut control_storage = MaybeUninit::<ControlBuffer>::uninit();
     let (control, control_len) = if enable_gso && message.segments > 1 {
-        let len = control_storage.set_udp_segment(message.segment_size as u16);
-        (control_storage.as_mut_ptr().cast::<c_void>(), len)
+        let (buf, len) = ControlBuffer::udp_segment(message.segment_size as u16);
+        let value = control_storage.write(buf);
+        (value.as_mut_ptr().cast::<c_void>(), len)
     } else {
         (std::ptr::null_mut(), 0)
     };
@@ -1106,6 +1128,7 @@ fn send_single_msg(
 #[cfg(target_os = "linux")]
 fn send_mmsg(
     fd: std::os::fd::RawFd,
+    arena: &[u8],
     messages: &[SendMessage],
     enable_gso: bool,
 ) -> io::Result<usize> {
@@ -1117,7 +1140,7 @@ fn send_mmsg(
         return Ok(0);
     }
     if count == 1 {
-        return send_single_msg(fd, &messages[0], enable_gso);
+        return send_single_msg(fd, arena, &messages[0], enable_gso);
     }
     // The common non-GSO batch contains about a dozen messages, well below
     // the hard ceiling. Leaving the backing arrays uninitialized avoids
@@ -1133,7 +1156,7 @@ fn send_mmsg(
         [const { MaybeUninit::uninit() }; MAX_BATCH_PACKETS];
 
     for (index, message) in messages.iter().take(count).enumerate() {
-        let payload = message.bytes();
+        let payload = &arena[message.range.clone()];
         let (address, address_len) = socket_addr_to_raw(message.to);
         let address = addresses[index].write(address);
         let iovec = iovecs[index].write(libc::iovec {
@@ -1142,9 +1165,8 @@ fn send_mmsg(
         });
 
         let (control, control_len) = if enable_gso && message.segments > 1 {
-            let mut value = ControlBuffer::default();
-            let len = value.set_udp_segment(message.segment_size as u16);
-            let value = controls[index].write(value);
+            let (buf, len) = ControlBuffer::udp_segment(message.segment_size as u16);
+            let value = controls[index].write(buf);
             (value.as_mut_ptr().cast::<c_void>(), len)
         } else {
             (std::ptr::null_mut(), 0)
@@ -1299,7 +1321,7 @@ mod tests {
         assert_eq!(batch.active().len(), 1);
         assert_eq!(batch.active()[0].segment_size, 1200);
         assert_eq!(batch.active()[0].segments, 3);
-        assert_eq!(batch.active()[0].bytes().len(), 3000);
+        assert_eq!(batch.message_bytes(0).len(), 3000);
     }
 
     #[test]
@@ -1330,7 +1352,7 @@ mod tests {
             Ok((1200, false))
         );
         assert_eq!(batch.packet_count(), 1);
-        assert_eq!(batch.active()[0].bytes().len(), 1200);
+        assert_eq!(batch.message_bytes(0).len(), 1200);
 
         // Equal segment appends in place.
         assert_eq!(
@@ -1341,7 +1363,7 @@ mod tests {
         );
         assert_eq!(batch.active().len(), 1);
         assert_eq!(batch.active()[0].segments, 2);
-        assert_eq!(batch.active()[0].bytes().len(), 2400);
+        assert_eq!(batch.message_bytes(0).len(), 2400);
 
         // Peer change splits cleanly without corrupting the previous message.
         assert_eq!(
@@ -1351,9 +1373,9 @@ mod tests {
             Ok((1200, true))
         );
         assert_eq!(batch.active().len(), 2);
-        assert_eq!(batch.active()[0].bytes().len(), 2400);
+        assert_eq!(batch.message_bytes(0).len(), 2400);
         assert_eq!(batch.active()[1].to, target_b);
-        assert_eq!(batch.active()[1].bytes(), &[3; 1200]);
+        assert_eq!(batch.message_bytes(1), &[3; 1200]);
 
         // Larger-than-segment packet after a short segment splits cleanly.
         assert_eq!(
@@ -1366,7 +1388,7 @@ mod tests {
         );
         assert_eq!(batch.active().len(), 3);
         assert_eq!(batch.active()[1].segments, 2);
-        assert_eq!(batch.active()[2].bytes(), &[5; 900]);
+        assert_eq!(batch.message_bytes(2), &[5; 900]);
     }
 
     #[test]
@@ -1393,8 +1415,8 @@ mod tests {
         }
         assert_eq!(batch.active().len(), 1);
         assert_eq!(batch.active()[0].segments, 10);
-        assert_eq!(batch.active()[0].bytes().len(), 12_000);
-        assert_eq!(batch.active()[0].bytes(), reference.active()[0].bytes());
+        assert_eq!(batch.message_bytes(0).len(), 12_000);
+        assert_eq!(batch.message_bytes(0), reference.message_bytes(0));
 
         // Case B: 11th 1,200 B packet spills cleanly to a second message under a 12,500 B budget.
         let mut split_batch = SendPacketBatch::new();
@@ -1421,14 +1443,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 1]
         );
-        assert_eq!(
-            split_batch.active()[0].bytes(),
-            split_ref.active()[0].bytes()
-        );
-        assert_eq!(
-            split_batch.active()[1].bytes(),
-            split_ref.active()[1].bytes()
-        );
+        assert_eq!(split_batch.message_bytes(0), split_ref.message_bytes(0));
+        assert_eq!(split_batch.message_bytes(1), split_ref.message_bytes(1));
 
         // Case C: a 500 B short tail fills the remaining 500 B of the 12,500 B aggregate in place.
         let mut tail_batch = SendPacketBatch::new();
@@ -1450,7 +1466,28 @@ mod tests {
         );
         assert_eq!(tail_batch.active().len(), 1);
         assert_eq!(tail_batch.active()[0].segments, 11);
-        assert_eq!(tail_batch.active()[0].bytes().len(), 12_500);
+        assert_eq!(tail_batch.message_bytes(0).len(), 12_500);
+    }
+
+    #[test]
+    fn gso_batch_never_appends_empty_datagram_to_super_packet() {
+        let target = "127.0.0.1:4433".parse().unwrap();
+        let mut batch = SendPacketBatch::new();
+        batch.push(&[1; 1200], send_info(target), true, 10_000);
+        batch.push(&[], send_info(target), true, 10_000);
+        batch.push(&[2; 1200], send_info(target), true, 10_000);
+
+        assert_eq!(batch.packet_count(), 3);
+        assert_eq!(batch.active().len(), 3);
+        assert_eq!(batch.active()[0].segments, 1);
+        assert_eq!(batch.active()[1].segments, 1);
+        assert_eq!(batch.active()[2].segments, 1);
+        #[cfg(target_os = "linux")]
+        {
+            let mut lens = Vec::new();
+            batch.for_each_packet(|pkt, _, _| lens.push(pkt.len()));
+            assert_eq!(lens, vec![1200, 0, 1200]);
+        }
     }
 
     #[test]
@@ -1538,10 +1575,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn control_buffer_udp_segment_encodes_valid_cmsg() {
+        let (mut buf, space) = ControlBuffer::udp_segment(1200);
+        // SAFETY: CMSG_SPACE/CMSG_LEN compute layout for a constant u16 payload,
+        // and `buf` is aligned and verified to hold one `cmsghdr` plus `u16`.
+        unsafe {
+            assert_eq!(
+                space,
+                libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) as usize
+            );
+            let hdr = buf.as_mut_ptr().cast::<libc::cmsghdr>();
+            assert_eq!((*hdr).cmsg_level, libc::IPPROTO_UDP);
+            assert_eq!((*hdr).cmsg_type, libc::UDP_SEGMENT);
+            #[cfg(target_env = "musl")]
+            let expected_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as _);
+            #[cfg(not(target_env = "musl"))]
+            let expected_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as _) as usize;
+            assert_eq!((*hdr).cmsg_len, expected_len);
+            assert_eq!(libc::CMSG_DATA(hdr).cast::<u16>().read_unaligned(), 1200);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn gro_control_message_requires_a_bounded_u16_payload() {
         use std::os::raw::c_void;
 
-        let mut control = ControlBuffer::default();
+        let mut control = ControlBuffer::<CONTROL_WORDS>::default();
         let control_header = control.as_mut_ptr().cast::<libc::cmsghdr>();
         // SAFETY: `control` is aligned and large enough for this header and
         // u16 payload, as checked by the preceding test.
@@ -1839,5 +1899,215 @@ mod tests {
             packets.push((packet.len(), packet[0]));
         });
         assert_eq!(packets, [(1200, 1), (1200, 2), (600, 3)]);
+    }
+
+    #[test]
+    fn dst_send_packet_batch_arena_and_empty_gso_guard_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let lengths = [0usize, 1, 64, 512, 1200, 1350];
+        let peers: [SocketAddr; 3] = [
+            "127.0.0.1:4433".parse().unwrap(),
+            "127.0.0.1:4434".parse().unwrap(),
+            "[::1]:4433".parse().unwrap(),
+        ];
+        let agg_limits = [512usize, 2400, 10_000, 65_535];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x7a2b_9c4e_1f6d_3850);
+            let mut batch = SendPacketBatch::new();
+            let mut oracle: Vec<(Vec<u8>, SocketAddr, SocketAddr)> = Vec::new();
+            let mut pending_group_break = false;
+            let mut expected_shared = false;
+
+            for step in 0usize..200 {
+                let op = rng.next_u64() % 10;
+                let prev_used = batch.used;
+                let prev_arena_used = batch.arena_used;
+                let prev_packet_count = batch.packet_count();
+                let prev_byte_count = batch.byte_count();
+                let prev_shared = batch.shared;
+
+                match op {
+                    0 => {
+                        batch.clear();
+                        oracle.clear();
+                        pending_group_break = false;
+                        expected_shared = false;
+                        assert!(batch.is_empty());
+                        assert!(!batch.shared);
+                    }
+                    1 => {
+                        batch.start_group();
+                        if !oracle.is_empty() {
+                            pending_group_break = true;
+                        }
+                    }
+                    2..=4 => {
+                        let len = lengths[rng.next_u64() as usize % lengths.len()];
+                        let to = peers[rng.next_u64() as usize % peers.len()];
+                        let info = send_info(to);
+                        let enable_gso = (rng.next_u64() & 1) == 1;
+                        let agg = agg_limits[rng.next_u64() as usize % agg_limits.len()];
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((seed as usize + step + i) & 0xff) as u8)
+                            .collect();
+                        batch.push(&payload, info, enable_gso, agg);
+                        oracle.push((payload, info.from, info.to));
+                        if pending_group_break {
+                            assert_eq!(batch.used, prev_used + 1, "seed={seed} step={step}");
+                            expected_shared = true;
+                            pending_group_break = false;
+                        }
+                    }
+                    _ => {
+                        let len = lengths[rng.next_u64() as usize % lengths.len()];
+                        let write_cap = len.max(1);
+                        let to = peers[rng.next_u64() as usize % peers.len()];
+                        let info = send_info(to);
+                        let enable_gso = (rng.next_u64() & 1) == 1;
+                        let agg = agg_limits[rng.next_u64() as usize % agg_limits.len()];
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((seed as usize ^ step ^ i) & 0xff) as u8)
+                            .collect();
+                        let mode = op % 3;
+                        let prev_snapshot: Vec<_> = batch
+                            .active()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                (
+                                    m.range.clone(),
+                                    m.segment_size,
+                                    m.segments,
+                                    batch.message_bytes(i).to_vec(),
+                                )
+                            })
+                            .collect();
+
+                        let res = batch.try_write_in_place(
+                            write_cap,
+                            enable_gso,
+                            agg,
+                            |dst| {
+                                if mode == 2 {
+                                    Err(())
+                                } else {
+                                    dst[..len].copy_from_slice(&payload);
+                                    Ok((len, info))
+                                }
+                            },
+                            |written, _| {
+                                assert_eq!(written, payload.as_slice());
+                                mode == 1
+                            },
+                        );
+
+                        if mode == 1 {
+                            assert_eq!(res, Ok((len, true)), "seed={seed} step={step}");
+                            oracle.push((payload, info.from, info.to));
+                            if pending_group_break {
+                                assert_eq!(batch.used, prev_used + 1, "seed={seed} step={step}");
+                                expected_shared = true;
+                                pending_group_break = false;
+                            }
+                        } else {
+                            if mode == 2 {
+                                assert_eq!(res, Err(()), "seed={seed} step={step}");
+                            } else {
+                                assert_eq!(res, Ok((len, false)), "seed={seed} step={step}");
+                            }
+                            assert_eq!(batch.used, prev_used, "seed={seed} step={step}");
+                            assert_eq!(
+                                batch.arena_used, prev_arena_used,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(
+                                batch.packet_count(),
+                                prev_packet_count,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(
+                                batch.byte_count(),
+                                prev_byte_count,
+                                "seed={seed} step={step}"
+                            );
+                            assert_eq!(batch.shared, prev_shared, "seed={seed} step={step}");
+                            for (i, (range, seg_sz, segs, bytes)) in
+                                prev_snapshot.iter().enumerate()
+                            {
+                                let m = &batch.active()[i];
+                                assert_eq!(&m.range, range);
+                                assert_eq!(m.segment_size, *seg_sz);
+                                assert_eq!(m.segments, *segs);
+                                assert_eq!(batch.message_bytes(i), bytes.as_slice());
+                            }
+                        }
+                    }
+                }
+
+                let expected_bytes: usize = oracle.iter().map(|(p, ..)| p.len()).sum();
+                assert_eq!(
+                    batch.packet_count(),
+                    oracle.len(),
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(
+                    batch.byte_count(),
+                    expected_bytes,
+                    "seed={seed} step={step}"
+                );
+                assert_eq!(batch.shared, expected_shared, "seed={seed} step={step}");
+
+                let mut prev_end = 0usize;
+                let mut reconstructed = Vec::with_capacity(oracle.len());
+                for (idx, msg) in batch.active().iter().enumerate() {
+                    assert!(msg.range.start >= prev_end, "seed={seed} step={step}");
+                    assert!(msg.range.start <= msg.range.end, "seed={seed} step={step}");
+                    assert!(msg.range.end <= batch.arena_used, "seed={seed} step={step}");
+                    prev_end = msg.range.end;
+
+                    let bytes = batch.message_bytes(idx);
+                    if msg.range.is_empty() {
+                        assert_eq!(msg.segments, 1, "seed={seed} step={step}");
+                        assert_eq!(msg.segment_size, 0, "seed={seed} step={step}");
+                        reconstructed.push((Vec::new(), msg.from, msg.to));
+                    } else {
+                        assert!(msg.segment_size > 0, "seed={seed} step={step}");
+                        assert!(
+                            (1..=MAX_BATCH_PACKETS).contains(&msg.segments),
+                            "seed={seed} step={step}"
+                        );
+                        let slices: Vec<&[u8]> = bytes.chunks(msg.segment_size).collect();
+                        assert_eq!(slices.len(), msg.segments, "seed={seed} step={step}");
+                        for (s_idx, slice) in slices.iter().enumerate() {
+                            if s_idx + 1 < slices.len() {
+                                assert_eq!(slice.len(), msg.segment_size);
+                            } else {
+                                assert!(!slice.is_empty() && slice.len() <= msg.segment_size);
+                            }
+                            reconstructed.push((slice.to_vec(), msg.from, msg.to));
+                        }
+                    }
+                }
+                assert_eq!(reconstructed, oracle, "seed={seed} step={step}");
+
+                #[cfg(target_os = "linux")]
+                {
+                    let mut visited = Vec::with_capacity(oracle.len());
+                    batch.for_each_packet(|p, from, to| visited.push((p.to_vec(), from, to)));
+                    assert_eq!(visited, oracle, "seed={seed} step={step}");
+                }
+            }
+        }
     }
 }

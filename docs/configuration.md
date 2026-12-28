@@ -860,6 +860,7 @@ enable_io_uring = true
 udp_recv_buffer_size = 8388608
 udp_send_buffer_size = 8388608
 cc_algorithm = "bbr2"
+# max_pacing_rate_mbps = 1000
 initial_congestion_window_packets = 32
 initial_max_data = 16777216
 initial_max_stream_data = 4194304
@@ -951,6 +952,10 @@ Important relationships:
   preserved on upgrade. Older configurations that omit `cc_algorithm` adopt
   the new default when upgraded; set `cc_algorithm = "cubic"` before upgrading
   if the existing behavior must be retained.
+- `max_pacing_rate_mbps` (optional, `1..=1000000`) caps the per-connection
+  BBR2 QUIC pacer rate in megabits per second. Requires `cc_algorithm` to be
+  `bbr`, `bbr2`, or `bbr2_gcongestion`.
+- `initial_congestion_window_packets` must be at least `1`.
 - `retry_mode = "adaptive"` accepts tokenless Initial packets below
   `retry_connection_threshold`, avoiding an extra low-load round trip. At or
   above the per-shard threshold, the server sends a stateless, authenticated

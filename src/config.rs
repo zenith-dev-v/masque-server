@@ -473,6 +473,9 @@ pub struct QuicSection {
     pub udp_send_buffer_size: usize,
     /// Congestion control algorithm: `cubic`, `reno`, or `bbr2`.
     pub cc_algorithm: String,
+    /// Optional upper rate for the BBR2 QUIC pacer, in megabits per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pacing_rate_mbps: Option<std::num::NonZeroU64>,
     /// Initial congestion window, in packets.
     pub initial_congestion_window_packets: usize,
     /// Connection-level flow control credit advertised at handshake, in bytes.
@@ -1016,6 +1019,7 @@ impl Default for QuicSection {
             // BBR2 can improve cold-connection throughput on long, lossy
             // paths. Operators can explicitly select CUBIC for their workload.
             cc_algorithm: "bbr2".into(),
+            max_pacing_rate_mbps: None,
             initial_congestion_window_packets: 32,
             initial_max_data: 16 * 1024 * 1024,
             initial_max_stream_data: 4 * 1024 * 1024,
@@ -1176,6 +1180,7 @@ enabled = false
         assert_eq!(cfg.quic.udp_recv_buffer_size, 8 * 1024 * 1024);
         assert_eq!(cfg.quic.udp_send_buffer_size, 8 * 1024 * 1024);
         assert_eq!(cfg.quic.cc_algorithm, "bbr2");
+        assert_eq!(cfg.quic.max_pacing_rate_mbps, None);
         assert!(cfg.quic.initial_max_stream_data <= cfg.quic.max_stream_window);
         assert!(cfg.quic.initial_max_data <= cfg.quic.max_connection_window);
         assert!(!cfg.quic.discover_pmtu);
@@ -1566,7 +1571,8 @@ enable_io_uring = false
         let cfg = parse_with_listener(
             r#"
 [quic]
-cc_algorithm = "cubic"
+cc_algorithm = "bbr2"
+max_pacing_rate_mbps = 1000
 initial_congestion_window_packets = 10
 initial_max_data = 1000000
 initial_max_stream_data = 500000
@@ -1578,8 +1584,15 @@ discover_pmtu = true
 pmtud_max_probes = 5
 "#,
         );
-        assert_eq!(cfg.quic.cc_algorithm, "cubic");
+        assert_eq!(cfg.quic.cc_algorithm, "bbr2");
+        assert_eq!(
+            cfg.quic.max_pacing_rate_mbps,
+            std::num::NonZeroU64::new(1000)
+        );
         assert_eq!(cfg.quic.initial_congestion_window_packets, 10);
+
+        let zero_rate = format!("[quic]\nmax_pacing_rate_mbps = 0\n{DISABLED_LISTENER}");
+        assert!(parse_toml(&zero_rate).is_err());
         assert_eq!(cfg.quic.initial_max_data, 1_000_000);
         assert_eq!(cfg.quic.initial_max_stream_data, 500_000);
         assert_eq!(cfg.quic.max_connection_window, 2_000_000);

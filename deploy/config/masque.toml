@@ -189,6 +189,9 @@ udp_send_buffer_size = 8388608
 # Congestion control: "cubic", "reno", or "bbr2". Paced packets are grouped
 # under bounded deadlines; compare throughput, latency, and loss on your path.
 cc_algorithm = "bbr2"
+# Optional upper rate for the BBR2 QUIC pacer, in Mbps (1..=1000000).
+# Requires cc_algorithm = "bbr", "bbr2", or "bbr2_gcongestion".
+# max_pacing_rate_mbps = 1000
 initial_congestion_window_packets = 32
 
 # Flow control. The initial windows cap a stream at window/RTT until quiche

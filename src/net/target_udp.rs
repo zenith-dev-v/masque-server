@@ -67,33 +67,7 @@ mod plan;
 pub use plan::TARGET_BATCH_SIZE;
 
 #[cfg(target_os = "linux")]
-const CONTROL_WORDS: usize = 4;
-
-#[cfg(target_os = "linux")]
-#[repr(C, align(8))]
-#[derive(Clone, Copy, Default)]
-struct ControlBuffer {
-    words: [usize; CONTROL_WORDS],
-}
-
-#[cfg(target_os = "linux")]
-impl ControlBuffer {
-    fn set_udp_segment(&mut self, segment_size: u16) -> usize {
-        self.words.fill(0);
-
-        // SAFETY: ControlBuffer is suitably aligned and large enough for one
-        // cmsghdr plus a u16 payload, as asserted by the test below.
-        unsafe {
-            let header = self.words.as_mut_ptr().cast::<libc::cmsghdr>();
-            (*header).cmsg_level = libc::IPPROTO_UDP;
-            (*header).cmsg_type = libc::UDP_SEGMENT;
-            (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as _) as _;
-            libc::CMSG_DATA(header).cast::<u16>().write(segment_size);
-
-            libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) as usize
-        }
-    }
-}
+use super::quic::ControlBuffer;
 
 #[cfg(target_os = "linux")]
 pub(crate) use plan::UDP_MIN_GSO_SEGMENT_SIZE;
@@ -446,7 +420,7 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
 
     if group_count == 1 {
         let group = &groups[0];
-        let mut control = ControlBuffer::default();
+        let mut control = MaybeUninit::<ControlBuffer>::uninit();
         // SAFETY: Zero is a valid initial representation for `msghdr`; every
         // field read by `sendmsg` is initialized below.
         let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -463,8 +437,8 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
             header.msg_iovlen = group.segments;
         }
         if group.segments > 1 {
-            let control_len = control.set_udp_segment(group.segment_size as u16);
-            header.msg_control = control.words.as_mut_ptr().cast::<c_void>();
+            let (buf, control_len) = ControlBuffer::udp_segment(group.segment_size as u16);
+            header.msg_control = control.write(buf).as_mut_ptr().cast::<c_void>();
             header.msg_controllen = control_len as _;
         }
         // SAFETY: `header` references initialized iovecs (`group.first..group.first + group.segments`),
@@ -507,9 +481,8 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
             header.msg_iovlen = group.segments;
         }
         if group.segments > 1 {
-            let control = controls[index].write(ControlBuffer::default());
-            let control_len = control.set_udp_segment(group.segment_size as u16);
-            header.msg_control = control.words.as_mut_ptr().cast::<c_void>();
+            let (buf, control_len) = ControlBuffer::udp_segment(group.segment_size as u16);
+            header.msg_control = controls[index].write(buf).as_mut_ptr().cast::<c_void>();
             header.msg_controllen = control_len as _;
         }
         header.msg_flags = 0;
