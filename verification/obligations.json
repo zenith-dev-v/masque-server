@@ -1343,9 +1343,10 @@
         "dst_doq_mux_core_chaos_64_seeds",
         "dst_doq_handshake_cancellation_and_response_boundaries_64_seeds",
         "doq_handshake_drops_cancelled_queries_and_bounds_queue",
+        "doq_driver_reaps_cancelled_queries_during_handshake_and_recovers_from_full_queue",
         "doq_rejects_multi_response_and_trailing_bytes_and_accepts_delayed_fin"
       ],
-      "scope": "bounded Loom over production src/tunnel/resolver/doq_slot.rs, Kani queue-cap and RFC 9250 §4.3.3 frame-boundary invariants over src/tunnel/resolver/doq_state.rs (inside dns_cache_fast_path_and_dual_stack_consistency), 64-seed SplitMix64 Sans-IO DSTs, and live loopback DoQ tests covering pre-handshake cancellation backlog, multi-response/trailing-byte rejection, and delayed FIN"
+      "scope": "bounded Loom over production src/tunnel/resolver/doq_slot.rs, Kani queue-cap and RFC 9250 §4.3.3 frame-boundary invariants over src/tunnel/resolver/doq_state.rs (inside dns_cache_fast_path_and_dual_stack_consistency), 64-seed SplitMix64 Sans-IO DSTs, direct production DoQ driver tests covering queue high-watermark, pre-handshake cancellation reaping, and full-queue backpressure recovery, and live loopback DoQ tests covering multi-response/trailing-byte rejection and delayed FIN"
     },
     {
       "source": "src/tunnel/udp.rs",

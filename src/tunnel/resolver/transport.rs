@@ -965,13 +965,44 @@ fn frame_error_to_exchange(err: DoqFrameError) -> ExchangeError {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct DoqDriverStats {
+    max_queued_len: std::sync::atomic::AtomicUsize,
+    current_queued_len: std::sync::atomic::AtomicUsize,
+    max_cancelled_remaining: std::sync::atomic::AtomicUsize,
+    dropped_cancelled_total: std::sync::atomic::AtomicUsize,
+}
+
 async fn run_doq_connection(
+    quic: quiche::Connection,
+    socket: UdpSocket,
+    local: SocketAddr,
+    peer: SocketAddr,
+    expected_ip: Option<IpAddr>,
+    rx: mpsc::Receiver<DoqPending<DoqWaiter>>,
+) {
+    run_doq_connection_inner(
+        quic,
+        socket,
+        local,
+        peer,
+        expected_ip,
+        rx,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+async fn run_doq_connection_inner(
     mut quic: quiche::Connection,
     socket: UdpSocket,
     local: SocketAddr,
     peer: SocketAddr,
     expected_ip: Option<IpAddr>,
     mut rx: mpsc::Receiver<DoqPending<DoqWaiter>>,
+    #[cfg(test)] stats: Option<std::sync::Arc<DoqDriverStats>>,
 ) {
     let mut out_buf = vec![0_u8; DOQ_QUIC_BUFFER_SIZE];
     let mut in_buf = vec![0_u8; 2048];
@@ -982,7 +1013,30 @@ async fn run_doq_connection(
 
     loop {
         // Reap cancelled queued callers even while the QUIC handshake is still pending.
+        #[cfg(test)]
+        let before_reap = mux.queued.len();
         mux.drop_cancelled_queued(|waiter| waiter.is_closed());
+        #[cfg(test)]
+        if let Some(stats) = stats.as_ref() {
+            let after_reap = mux.queued.len();
+            stats
+                .dropped_cancelled_total
+                .fetch_add(before_reap.saturating_sub(after_reap), Ordering::Relaxed);
+            stats
+                .current_queued_len
+                .store(after_reap, Ordering::Relaxed);
+            stats
+                .max_queued_len
+                .fetch_max(after_reap, Ordering::Relaxed);
+            let remaining_cancelled = mux
+                .queued
+                .iter()
+                .filter(|pending| pending.waiter.is_closed())
+                .count();
+            stats
+                .max_cancelled_remaining
+                .fetch_max(remaining_cancelled, Ordering::Relaxed);
+        }
         if quic.is_established() {
             if !cert_verified {
                 if let Some(ip) = expected_ip
@@ -1149,7 +1203,7 @@ async fn run_doq_connection(
             .timeout()
             .unwrap_or(Duration::from_millis(50))
             .min(idle_remaining);
-        if !mux.can_enqueue() && !mux.rx_closed {
+        if !mux.queued.is_empty() {
             // Periodically wake to reap cancelled queued callers during stalled handshakes.
             wait = wait.min(Duration::from_millis(50));
         }
@@ -1189,6 +1243,12 @@ async fn run_doq_connection(
                         if !query.waiter.is_closed() {
                             last_activity = Instant::now();
                             let _ = mux.try_enqueue(query);
+                            #[cfg(test)]
+                            if let Some(stats) = stats.as_ref() {
+                                let len = mux.queued.len();
+                                stats.current_queued_len.store(len, Ordering::Relaxed);
+                                stats.max_queued_len.fetch_max(len, Ordering::Relaxed);
+                            }
                         }
                     }
                     None => {
@@ -1305,5 +1365,150 @@ mod tests {
                 "bad={bad:?}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doq_driver_reaps_cancelled_queries_during_handshake_and_recovers_from_full_queue() {
+        let make_pending = || {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            (
+                DoqPending {
+                    framed_query: vec![0_u8; 14],
+                    waiter: reply_tx,
+                },
+                reply_rx,
+            )
+        };
+
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = blackhole.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(peer).await.unwrap();
+        let local = client_socket.local_addr().unwrap();
+
+        let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        cfg.set_application_protos(&[b"doq"]).unwrap();
+        cfg.set_max_idle_timeout(30_000);
+        let scid = quiche::ConnectionId::from_ref(&[0x42_u8; 16]);
+        let quic = quiche::connect(Some("dns.example.test"), &scid, local, peer, &mut cfg).unwrap();
+
+        let (tx, rx) = mpsc::channel(MAX_DOQ_IN_FLIGHT);
+        let stats = std::sync::Arc::new(DoqDriverStats::default());
+        let driver = tokio::spawn(run_doq_connection_inner(
+            quic,
+            client_socket,
+            local,
+            peer,
+            None,
+            rx,
+            Some(std::sync::Arc::clone(&stats)),
+        ));
+
+        // Phase A: 8 waves x 16 live queries (128 > MAX_DOQ_IN_FLIGHT = 64) queued during
+        // the stalled handshake and then cancelled; every wave must be fully reaped.
+        for wave in 0..8usize {
+            let mut rxs = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let (pending, reply_rx) = make_pending();
+                tx.try_send(pending).unwrap();
+                rxs.push(reply_rx);
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while stats.current_queued_len.load(Ordering::Relaxed) != 16 {
+                assert!(
+                    Instant::now() < deadline,
+                    "wave={wave}: driver did not enqueue 16 live queries (queued={})",
+                    stats.current_queued_len.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(rxs);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while stats.current_queued_len.load(Ordering::Relaxed) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "wave={wave}: driver failed to reap cancelled queries (queued={}, dropped={}, max_cancelled={})",
+                    stats.current_queued_len.load(Ordering::Relaxed),
+                    stats.dropped_cancelled_total.load(Ordering::Relaxed),
+                    stats.max_cancelled_remaining.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(stats.dropped_cancelled_total.load(Ordering::Relaxed), 128);
+        assert!(stats.max_queued_len.load(Ordering::Relaxed) <= MAX_DOQ_IN_FLIGHT);
+        assert_eq!(stats.max_cancelled_remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.current_queued_len.load(Ordering::Relaxed), 0);
+
+        // Phase B: Fill all 64 queue slots and all 64 channel slots to prove backpressure.
+        let mut live_rxs = Vec::with_capacity(MAX_DOQ_IN_FLIGHT);
+        for _ in 0..MAX_DOQ_IN_FLIGHT {
+            let (pending, reply_rx) = make_pending();
+            tx.try_send(pending).unwrap();
+            live_rxs.push(reply_rx);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while stats.current_queued_len.load(Ordering::Relaxed) != MAX_DOQ_IN_FLIGHT {
+            assert!(
+                Instant::now() < deadline,
+                "driver did not fill queue to {MAX_DOQ_IN_FLIGHT} (queued={})",
+                stats.current_queued_len.load(Ordering::Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut buffered_rxs = Vec::with_capacity(MAX_DOQ_IN_FLIGHT);
+        for _ in 0..MAX_DOQ_IN_FLIGHT {
+            let (pending, reply_rx) = make_pending();
+            tx.try_send(pending).unwrap();
+            buffered_rxs.push(reply_rx);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            stats.current_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT,
+            "driver must stop draining channel once internal queue reaches cap"
+        );
+        assert_eq!(
+            stats.max_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT
+        );
+        let (overflow_pending, _overflow_rx) = make_pending();
+        assert!(matches!(
+            tx.try_send(overflow_pending),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+
+        // Cancel 32 queued callers and verify the reap wakeup frees queue and channel capacity.
+        live_rxs.drain(..32);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while stats.dropped_cancelled_total.load(Ordering::Relaxed) < 128 + 32 || tx.capacity() == 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "driver did not recover after cancelling 32 queued callers (dropped={}, capacity={})",
+                stats.dropped_cancelled_total.load(Ordering::Relaxed),
+                tx.capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            stats.max_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT
+        );
+        assert_eq!(stats.max_cancelled_remaining.load(Ordering::Relaxed), 0);
+        let (recovery_pending, recovery_rx) = make_pending();
+        assert!(tx.try_send(recovery_pending).is_ok());
+
+        drop(tx);
+        drop(live_rxs);
+        drop(buffered_rxs);
+        drop(recovery_rx);
+        let joined = tokio::time::timeout(Duration::from_secs(2), driver).await;
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "driver did not exit cleanly after shutdown: {joined:?}"
+        );
+        drop(blackhole);
     }
 }
