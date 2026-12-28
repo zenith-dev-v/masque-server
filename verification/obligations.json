@@ -496,12 +496,13 @@
       "tests": [
         "udp_stage_releases_only_oversize_storage",
         "staged_datagram_borrows_chunk_slices_and_handles_split_owned_payloads",
-        "dst_http2_udp_multi_chunk_staging_and_flow_release_64_seeds"
+        "dst_http2_udp_multi_chunk_staging_and_flow_release_64_seeds",
+        "udp_chunks_recycle_releases_oversize_storage_and_caps_tiny_frame_batches"
       ],
       "evidence": [
         "udp_stage_retention"
       ],
-      "scope": "Kani checks one owned or borrowed descriptor at capacities 1 through 8192 plus symbolic multi-chunk StagedDatagram::from_cow and as_slice indexing over fixed 2x4-byte chunks. A 64-seed SplitMix64 Sans-IO DST exercises multi-chunk staging, cross-chunk splits, non-zero contexts, unknown capsule skipping, recycle bounds, and flow-control release accounting. Native tests exercise dense batches. The limit applies after draining, not during decode."
+      "scope": "Kani checks one owned or borrowed descriptor at capacities 1 through 8192, chunk-buffer recycling at capacities 1 through 8192 (bounded to RETAINED_CHUNKS=64), shared can_drain_more batch cutoffs, and symbolic multi-chunk StagedDatagram::from_cow and as_slice indexing over fixed 2x4-byte chunks. A 64-seed SplitMix64 Sans-IO DST aligned with production cutoffs exercises multi-chunk staging, cross-chunk splits, non-zero contexts, unknown capsule skipping, stage/chunk recycle bounds, and flow-control release accounting. Native tests exercise dense and tiny-frame batches."
     },
     {
       "id": "socket.batch",

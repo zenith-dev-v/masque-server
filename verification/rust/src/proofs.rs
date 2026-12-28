@@ -678,6 +678,27 @@ fn udp_stage_retention() {
     if before <= RETAINED_DATAGRAMS {
         assert_eq!(stage.capacity(), before);
     }
+
+    let chunk_cap: usize = kani::any();
+    kani::assume((1..=8192).contains(&chunk_cap));
+    let mut chunk_buf: Vec<u8> = Vec::with_capacity(chunk_cap);
+    chunk_buf.push(0);
+    let chunk_before = chunk_buf.capacity();
+    recycle_chunks(&mut chunk_buf);
+    assert!(chunk_buf.is_empty());
+    assert!(chunk_buf.capacity() <= RETAINED_CHUNKS);
+    if chunk_before <= RETAINED_CHUNKS {
+        assert_eq!(chunk_buf.capacity(), chunk_before);
+    }
+
+    let staged_n: usize = kani::any();
+    let chunks_n: usize = kani::any();
+    let bytes_n: usize = kani::any();
+    let can_more = can_drain_more(staged_n, chunks_n, bytes_n, 32, MAX_BATCH_CHUNKS, 64 * 1024);
+    assert_eq!(
+        can_more,
+        staged_n < 32 && chunks_n < MAX_BATCH_CHUNKS && bytes_n < 64 * 1024
+    );
 }
 
 #[allow(dead_code)]

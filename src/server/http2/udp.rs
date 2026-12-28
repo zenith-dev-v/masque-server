@@ -1,9 +1,9 @@
 //! CONNECT-UDP relay over DATAGRAM capsules on one HTTP/2 stream.
 
 mod stage;
+use stage::{MAX_BATCH_CHUNKS, StagedDatagram, can_drain_more, recycle_chunks, recycle_stage};
 #[cfg(test)]
-use stage::RETAINED_DATAGRAMS;
-use stage::{StagedDatagram, recycle_stage};
+use stage::{RETAINED_CHUNKS, RETAINED_DATAGRAMS};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,9 +184,14 @@ pub(super) async fn serve(
             let drain_result = std::future::poll_fn(|cx| {
                 let mut any_chunk = false;
                 let mut drained_bytes = 0usize;
-                while stage.len() < target_udp::TARGET_BATCH_SIZE
-                    && drained_bytes < MAX_ENCODED_BATCH_BYTES
-                {
+                while can_drain_more(
+                    stage.len(),
+                    chunks.len(),
+                    drained_bytes,
+                    target_udp::TARGET_BATCH_SIZE,
+                    MAX_BATCH_CHUNKS,
+                    MAX_ENCODED_BATCH_BYTES,
+                ) {
                     match body.poll_data(cx) {
                         std::task::Poll::Ready(Some(Ok(chunk))) => {
                             any_chunk = true;
@@ -334,7 +339,7 @@ pub(super) async fn serve(
                 activity.touch();
                 recycle_stage(&mut stage);
             }
-            chunks.clear();
+            recycle_chunks(&mut chunks);
             if unreleased_capacity >= MAX_ENCODED_BATCH_BYTES || saw_pending || saw_eof {
                 let grant = std::mem::take(&mut unreleased_capacity);
                 if grant > 0 {
@@ -706,10 +711,16 @@ mod tests {
                 let mut saw_pending = false;
                 let mut saw_eof = false;
                 let mut any_chunk = false;
+                let mut drained_bytes = 0usize;
 
-                while stage.len() < target_udp::TARGET_BATCH_SIZE
-                    && unreleased_capacity < MAX_ENCODED_BATCH_BYTES
-                {
+                while can_drain_more(
+                    stage.len(),
+                    chunks.len(),
+                    drained_bytes,
+                    target_udp::TARGET_BATCH_SIZE,
+                    MAX_BATCH_CHUNKS,
+                    MAX_ENCODED_BATCH_BYTES,
+                ) {
                     if next_chunk >= input_chunks.len() {
                         saw_eof = true;
                         break;
@@ -723,6 +734,7 @@ mod tests {
                     let chunk = input_chunks[next_chunk].clone();
                     next_chunk += 1;
                     any_chunk = true;
+                    drained_bytes += chunk.len();
                     unreleased_capacity += chunk.len();
                     let chunk_idx = chunks.len();
                     decoder
@@ -746,6 +758,11 @@ mod tests {
                     chunks.push(chunk);
                 }
 
+                assert!(
+                    chunks.len() <= MAX_BATCH_CHUNKS,
+                    "seed={seed}: chunks {} exceeded {MAX_BATCH_CHUNKS}",
+                    chunks.len()
+                );
                 for staged in &stage {
                     actual.push(staged.as_slice(&chunks).to_vec());
                 }
@@ -758,7 +775,13 @@ mod tests {
                     "seed={seed}: stage capacity {} exceeded {RETAINED_DATAGRAMS}",
                     stage.capacity()
                 );
-                chunks.clear();
+                recycle_chunks(&mut chunks);
+                assert!(chunks.is_empty(), "seed={seed}");
+                assert!(
+                    chunks.capacity() <= RETAINED_CHUNKS,
+                    "seed={seed}: chunks capacity {} exceeded {RETAINED_CHUNKS}",
+                    chunks.capacity()
+                );
 
                 if unreleased_capacity >= MAX_ENCODED_BATCH_BYTES || saw_pending || saw_eof {
                     total_released += std::mem::take(&mut unreleased_capacity);
@@ -774,6 +797,56 @@ mod tests {
             assert_eq!(unreleased_capacity, 0, "seed={seed}");
             assert_eq!(total_released, wire.len(), "seed={seed}");
             assert_eq!(actual, expected, "seed={seed}");
+        }
+    }
+
+    #[test]
+    fn udp_chunks_recycle_releases_oversize_storage_and_caps_tiny_frame_batches() {
+        let mut oversize_chunks: Vec<Bytes> = Vec::with_capacity(RETAINED_CHUNKS * 4);
+        oversize_chunks.push(Bytes::from_static(b"x"));
+        recycle_chunks(&mut oversize_chunks);
+        assert!(oversize_chunks.is_empty());
+        assert_eq!(oversize_chunks.capacity(), 0);
+
+        let mut warm_chunks: Vec<Bytes> = Vec::with_capacity(RETAINED_CHUNKS);
+        warm_chunks.push(Bytes::from_static(b"y"));
+        recycle_chunks(&mut warm_chunks);
+        assert!(warm_chunks.is_empty());
+        assert_eq!(warm_chunks.capacity(), RETAINED_CHUNKS);
+
+        // Simulate 300 1-byte chunks carrying a skipped unknown capsule:
+        // drain cutoff must stop at MAX_BATCH_CHUNKS before staging any datagram.
+        let mut wire = Vec::new();
+        varint::encode_to_vec(0x21, &mut wire).unwrap();
+        varint::encode_to_vec(300, &mut wire).unwrap();
+        wire.extend(std::iter::repeat_n(0xab, 300));
+        let mut decoder = DatagramCapsules::new(MAX_UDP_PAYLOAD + 8);
+        let mut chunks: Vec<Bytes> = Vec::new();
+        let mut pos = 0usize;
+        while pos < wire.len() {
+            let mut drained_bytes = 0usize;
+            while pos < wire.len()
+                && can_drain_more(
+                    0,
+                    chunks.len(),
+                    drained_bytes,
+                    target_udp::TARGET_BATCH_SIZE,
+                    MAX_BATCH_CHUNKS,
+                    MAX_ENCODED_BATCH_BYTES,
+                )
+            {
+                let chunk = Bytes::copy_from_slice(&wire[pos..pos + 1]);
+                pos += 1;
+                drained_bytes += 1;
+                decoder
+                    .decode_cow_with(&chunk, |_, _| unreachable!("unknown capsule skipped"))
+                    .unwrap();
+                chunks.push(chunk);
+            }
+            assert!(chunks.len() <= MAX_BATCH_CHUNKS);
+            recycle_chunks(&mut chunks);
+            assert!(chunks.is_empty());
+            assert!(chunks.capacity() <= RETAINED_CHUNKS);
         }
     }
 }
