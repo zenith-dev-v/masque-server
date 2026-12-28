@@ -1,6 +1,9 @@
 //! Buffered TCP stream wrapper that coalesces consecutive small TLS records
 //! into larger kernel `write()` calls and flushes explicitly on `poll_flush`.
 
+mod core;
+
+use core::WriteBufferCore;
 use std::{
     io,
     ops::{Deref, DerefMut},
@@ -20,8 +23,7 @@ pub(crate) const DEFAULT_TCP_WRITE_BUF_CAP: usize = 68 * 1024;
 #[derive(Debug)]
 pub(crate) struct BufWriteStream<S> {
     inner: S,
-    write_buf: Vec<u8>,
-    write_pos: usize,
+    core: WriteBufferCore<DEFAULT_TCP_WRITE_BUF_CAP>,
 }
 
 pub(crate) type BufWriteTcpStream = BufWriteStream<TcpStream>;
@@ -31,8 +33,7 @@ impl<S> BufWriteStream<S> {
     pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
-            write_buf: Vec::new(),
-            write_pos: 0,
+            core: WriteBufferCore::new(),
         }
     }
 }
@@ -53,17 +54,13 @@ impl<S> DerefMut for BufWriteStream<S> {
 
 impl<S: AsyncWrite + Unpin> BufWriteStream<S> {
     fn flush_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_pos < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
-            )?;
+        while self.core.buffered() > 0 {
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, self.core.pending_slice()))?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
             }
-            self.write_pos += n;
+            self.core.advance_flushed(n);
         }
-        self.write_buf.clear();
-        self.write_pos = 0;
         Poll::Ready(Ok(()))
     }
 }
@@ -87,27 +84,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BufWriteStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let buffered = self.write_buf.len() - self.write_pos;
-        if buffered > 0 && buffered + buf.len() > DEFAULT_TCP_WRITE_BUF_CAP {
+        if self.core.needs_flush_before(buf.len()) {
             ready!(self.flush_buf(cx))?;
         }
-        if self.write_buf.len() == self.write_pos && buf.len() >= DEFAULT_TCP_WRITE_BUF_CAP {
-            self.write_buf.clear();
-            self.write_pos = 0;
+        if self.core.can_passthrough(buf.len()) {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
-        let buffered = self.write_buf.len() - self.write_pos;
-        if self.write_pos > 0 && self.write_buf.len() + buf.len() > DEFAULT_TCP_WRITE_BUF_CAP {
-            let write_pos = self.write_pos;
-            self.write_buf.copy_within(write_pos.., 0);
-            self.write_buf.truncate(buffered);
-            self.write_pos = 0;
-        }
-        if self.write_buf.capacity() < DEFAULT_TCP_WRITE_BUF_CAP {
-            let additional = DEFAULT_TCP_WRITE_BUF_CAP - self.write_buf.len();
-            self.write_buf.reserve(additional);
-        }
-        self.write_buf.extend_from_slice(buf);
+        let appended = self.core.append(buf);
+        debug_assert!(appended);
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -241,6 +225,64 @@ mod tests {
         let mut ok_stream = BufWriteStream::new(RecordingWriter::new(usize::MAX));
         ok_stream.write_all(&large).await.unwrap();
         assert_eq!(ok_stream.chunks, vec![DEFAULT_TCP_WRITE_BUF_CAP]);
-        assert!(ok_stream.write_buf.is_empty());
+        assert_eq!(ok_stream.core.buffered(), 0);
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    #[tokio::test]
+    async fn dst_buf_write_stream_64_seeds() {
+        for seed in 0..64u64 {
+            let mut rng = SplitMix64(seed.wrapping_add(0xb0f7_c123));
+            let partial = 1 + (rng.next_u64() as usize % (DEFAULT_TCP_WRITE_BUF_CAP + 4096));
+            let mut stream = BufWriteStream::new(RecordingWriter::new(partial));
+            let mut expected = Vec::new();
+            for op in 0..48usize {
+                match rng.next_u64() % 5 {
+                    0..=2 => {
+                        let len = match rng.next_u64() % 6 {
+                            0 => 0,
+                            1 => 1,
+                            2 => 16 * 1024,
+                            3 => 1 + (rng.next_u64() as usize % 4096),
+                            4 => DEFAULT_TCP_WRITE_BUF_CAP,
+                            _ => DEFAULT_TCP_WRITE_BUF_CAP + 1234,
+                        };
+                        let chunk: Vec<u8> = (0..len)
+                            .map(|i| ((seed as usize).wrapping_add(op).wrapping_add(i)) as u8)
+                            .collect();
+                        stream.pending_once = (rng.next_u64() & 1) != 0;
+                        stream.write_all(&chunk).await.unwrap();
+                        expected.extend_from_slice(&chunk);
+                        stream.core.check_invariants();
+                    }
+                    3 => {
+                        stream.pending_once = (rng.next_u64() & 1) != 0;
+                        stream.flush().await.unwrap();
+                        assert_eq!(stream.core.buffered(), 0, "seed={seed}");
+                        assert_eq!(stream.written, expected, "seed={seed}");
+                    }
+                    _ => {
+                        stream.pending_once = (rng.next_u64() & 1) != 0;
+                        stream.shutdown().await.unwrap();
+                        assert_eq!(stream.core.buffered(), 0, "seed={seed}");
+                        assert_eq!(stream.written, expected, "seed={seed}");
+                    }
+                }
+            }
+            stream.flush().await.unwrap();
+            assert_eq!(stream.core.buffered(), 0, "seed={seed}");
+            assert_eq!(stream.written, expected, "seed={seed}");
+        }
     }
 }

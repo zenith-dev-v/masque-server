@@ -1,5 +1,7 @@
 //! `CONNECT-UDP Bind` (`draft-ietf-masque-connect-udp-listen`) relay over one HTTP/2 stream.
 
+mod batch_send;
+
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -592,10 +594,9 @@ async fn send_bound_datagram_data(
     context_id: u64,
     contexts: &Mutex<UdpBindContextTable>,
 ) -> Result<(), h2::Error> {
-    let mut capsule_idx = 0usize;
-    let mut in_capsule_remaining = 0usize;
+    let mut cursor = batch_send::BoundDatagramBatchCursor::new(data.len());
     while data.has_remaining() {
-        send.reserve_capacity(data.remaining());
+        send.reserve_capacity(cursor.next_reservation());
         let capacity = poll_fn(|cx| send.poll_capacity(cx))
             .await
             .ok_or_else(|| h2::Error::from(Reason::STREAM_CLOSED))??;
@@ -603,42 +604,26 @@ async fn send_bound_datagram_data(
             .lock()
             .expect("udp bind table poisoned")
             .is_context_active(context_id);
-        if !active {
-            if in_capsule_remaining == 0 {
-                // At a capsule boundary (byte 0 of the next capsule has not
-                // been written yet): reclaim the unbuffered capacity
-                // reservation before returning, otherwise a subsequent smaller
-                // send hits Ordering::Less in h2 without clearing
-                // send_capacity_inc and can stall poll_capacity.
-                send.reserve_capacity(0);
-                return Ok(());
-            }
-            // Mid-capsule: finish only the already-started capsule and drop
-            // all subsequent coalesced capsules in this batch, reclaiming
-            // their reserved capacity right away so subsequent smaller sends
-            // do not hit Ordering::Less in h2 and stall poll_capacity.
-            if data.len() > in_capsule_remaining {
-                data.truncate(in_capsule_remaining);
-                send.reserve_capacity(in_capsule_remaining);
-            }
+        let decision = cursor.on_capacity(capsule_lens, capacity, active);
+        if let Some(truncate_to) = decision.truncate_to {
+            data.truncate(truncate_to);
         }
-        let take = capacity.min(data.remaining());
+        if let Some(release_to) = decision.release_reservation_to {
+            // Reclaim excess capacity reserved for dropped unstarted capsules
+            // so subsequent smaller sends do not hit Ordering::Less in h2 and
+            // stall poll_capacity.
+            send.reserve_capacity(release_to);
+        }
+        if decision.purge_early {
+            return Ok(());
+        }
+        let take = decision.send_len;
         let chunk = if take == data.len() {
             std::mem::take(&mut data)
         } else {
             data.split_to(take)
         };
         send.send_data(chunk, false)?;
-        let mut consumed = take;
-        while consumed > 0 {
-            if in_capsule_remaining == 0 {
-                in_capsule_remaining = capsule_lens[capsule_idx];
-                capsule_idx += 1;
-            }
-            let step = consumed.min(in_capsule_remaining);
-            in_capsule_remaining -= step;
-            consumed -= step;
-        }
     }
     Ok(())
 }

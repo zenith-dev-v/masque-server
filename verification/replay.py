@@ -123,7 +123,14 @@ KANI_GROUPS = {
                           "udp_bind_request_classification",
                           "udp_bind_family_selection_invariants",
                           "udp_bind_context_table_invariants"}),
-    "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
+    "batch": (CORE_KANI, {
+        "batch_groups_cover_reported_prefix",
+        "tun_batch_consumed_once",
+        "udp_stage_retention",
+        "h2_buf_tcp_write_conservation",
+        "h2_udp_bind_batch_close_purge_and_capacity",
+        "h2_flow_control_release_conservation",
+    }),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {
         "uring_user_data_roundtrip_and_disjoint",

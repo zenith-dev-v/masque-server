@@ -3202,3 +3202,287 @@ fn dns_cache_fast_path_and_dual_stack_consistency() {
         }
     }
 }
+
+#[allow(dead_code)]
+#[path = "../../../src/net/buf_tcp/core.rs"]
+mod buf_tcp_core;
+#[allow(dead_code)]
+#[path = "../../../src/server/http2/flow_batch.rs"]
+mod h2_flow_batch;
+#[allow(dead_code)]
+#[path = "../../../src/server/http2/udp_bind/batch_send.rs"]
+mod udp_bind_batch_send;
+
+struct FixedWriteBuf<const CAP: usize> {
+    data: [u8; CAP],
+    len: usize,
+}
+
+impl<const CAP: usize> buf_tcp_core::WriteBufferStorage<CAP> for FixedWriteBuf<CAP> {
+    fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn compact_from(&mut self, pos: usize, remaining: usize) {
+        let mut i = 0;
+        while i < remaining {
+            self.data[i] = self.data[pos + i];
+            i += 1;
+        }
+        self.len = remaining;
+    }
+
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        let mut i = 0;
+        while i < data.len() {
+            self.data[self.len + i] = data[i];
+            i += 1;
+        }
+        self.len += data.len();
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn h2_buf_tcp_write_conservation() {
+    use buf_tcp_core::WriteBufferCore;
+
+    const CAP: usize = 4;
+    let mut core = WriteBufferCore::<CAP, FixedWriteBuf<CAP>>::with_storage(FixedWriteBuf {
+        data: [0u8; CAP],
+        len: 0,
+    });
+    let mut expected = [0u8; 9];
+    let mut expected_len = 0usize;
+    let mut flushed = [0u8; 9];
+    let mut flushed_len = 0usize;
+
+    // Phase 1: write 1..=4 symbolic bytes.
+    let len1: usize = kani::any();
+    kani::assume((1..=4).contains(&len1));
+    let mut tmp1 = [0u8; 4];
+    for i in 0..len1 {
+        let b: u8 = kani::any();
+        tmp1[i] = b;
+        expected[i] = b;
+    }
+    expected_len += len1;
+    assert!(core.append(&tmp1[..len1]));
+    core.check_invariants();
+
+    // Phase 2: partial or full flush (0..=len1 bytes).
+    let take1: usize = kani::any();
+    kani::assume(take1 <= len1);
+    if take1 > 0 {
+        let slice = &core.pending_slice()[..take1];
+        for i in 0..take1 {
+            flushed[i] = slice[i];
+        }
+        flushed_len += take1;
+        core.advance_flushed(take1);
+    }
+    core.check_invariants();
+
+    // Phase 3: write 1..=5 symbolic bytes (covers compaction, flush-before, and pass-through).
+    let len2: usize = kani::any();
+    kani::assume((1..=5).contains(&len2));
+    let mut tmp2 = [0u8; 5];
+    for i in 0..len2 {
+        let b: u8 = kani::any();
+        tmp2[i] = b;
+        expected[expected_len + i] = b;
+    }
+    expected_len += len2;
+
+    if core.needs_flush_before(len2) {
+        let slice = core.pending_slice();
+        let n = slice.len();
+        for i in 0..n {
+            flushed[flushed_len + i] = slice[i];
+        }
+        flushed_len += n;
+        core.advance_flushed(n);
+    }
+    let saw_passthrough = core.can_passthrough(len2);
+    let saw_compact;
+    if saw_passthrough {
+        for i in 0..len2 {
+            flushed[flushed_len + i] = tmp2[i];
+        }
+        flushed_len += len2;
+        saw_compact = false;
+    } else {
+        saw_compact = core.pos() > 0 && core.len() + len2 > CAP;
+        assert!(core.append(&tmp2[..len2]));
+    }
+    core.check_invariants();
+
+    // Phase 4: final flush drains every byte in order.
+    let rem = core.pending_slice();
+    let n = rem.len();
+    for i in 0..n {
+        flushed[flushed_len + i] = rem[i];
+    }
+    flushed_len += n;
+    core.advance_flushed(n);
+    assert!(core.buffered() == 0);
+    assert!(flushed_len == expected_len);
+    for i in 0..flushed_len {
+        assert!(flushed[i] == expected[i]);
+    }
+    kani::cover!(saw_compact, "compaction triggered across partial flush");
+    kani::cover!(saw_passthrough, "large empty write passed straight through");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn h2_udp_bind_batch_close_purge_and_capacity() {
+    use udp_bind_batch_send::BoundDatagramBatchCursor;
+
+    let count: usize = kani::any();
+    kani::assume((1..=3).contains(&count));
+    let l0: usize = kani::any();
+    let l1: usize = kani::any();
+    let l2: usize = kani::any();
+    kani::assume((1..=6).contains(&l0));
+    kani::assume((1..=6).contains(&l1));
+    kani::assume((1..=6).contains(&l2));
+    let lens_all = [l0, l1, l2];
+    let lens = &lens_all[..count];
+
+    let mut boundaries = [0usize; 3];
+    let mut total = 0usize;
+    for i in 0..count {
+        total += lens[i];
+        boundaries[i] = total;
+    }
+
+    let mut cursor = BoundDatagramBatchCursor::new(total);
+    let mut active = true;
+    let mut sent = 0usize;
+    let mut close_at: Option<usize> = None;
+    let mut saw_boundary_purge = false;
+    let mut saw_mid_capsule_truncate = false;
+
+    for _step in 0..4 {
+        if cursor.remaining_bytes() == 0 {
+            break;
+        }
+        let _ = cursor.next_reservation();
+        if active && kani::any::<bool>() {
+            active = false;
+            close_at = Some(sent);
+        }
+        let cap: usize = kani::any();
+        kani::assume((1..=20).contains(&cap));
+        let was_mid_capsule = cursor.in_capsule_remaining() > 0;
+        let decision = cursor.on_capacity(lens, cap, active);
+        if decision.purge_early {
+            assert!(!active);
+            assert!(decision.send_len == 0);
+            assert!(decision.release_reservation_to == Some(0));
+            saw_boundary_purge = true;
+            break;
+        }
+        if !active && was_mid_capsule && decision.truncate_to.is_some() {
+            saw_mid_capsule_truncate = true;
+        }
+        assert!(decision.send_len <= cap);
+        sent += decision.send_len;
+    }
+
+    if cursor.remaining_bytes() == 0 {
+        assert!(cursor.reserved_capacity() == 0);
+        let mut on_boundary = sent == 0;
+        for i in 0..count {
+            if sent == boundaries[i] {
+                on_boundary = true;
+            }
+        }
+        assert!(on_boundary);
+        if let Some(at_close) = close_at {
+            let mut expected = if at_close == 0 { 0 } else { total };
+            if at_close > 0 {
+                for i in 0..count {
+                    if boundaries[i] >= at_close {
+                        expected = boundaries[i];
+                        break;
+                    }
+                }
+            }
+            assert!(sent == expected);
+        } else {
+            assert!(sent == total);
+        }
+    }
+    kani::cover!(
+        saw_boundary_purge,
+        "close at capsule boundary purges unstarted capsules"
+    );
+    kani::cover!(
+        saw_mid_capsule_truncate,
+        "close mid-capsule finishes started capsule and drops tail"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn h2_flow_control_release_conservation() {
+    use h2_flow_batch::FlowReleaseAccumulator;
+
+    let threshold: usize = kani::any();
+    kani::assume((1..=16).contains(&threshold));
+    let mut acc = FlowReleaseAccumulator::new(threshold);
+    let mut oracle_recorded = 0usize;
+    let mut oracle_released = 0usize;
+
+    for _step in 0..4 {
+        let op: u8 = kani::any();
+        match op % 4 {
+            0 => {
+                let n: usize = kani::any();
+                kani::assume(n <= 16);
+                acc.record(n);
+                oracle_recorded += n;
+            }
+            1 => {
+                if let Some(grant) = acc.take_all() {
+                    oracle_released += grant;
+                }
+                assert!(acc.unreleased() == 0);
+            }
+            2 => {
+                let saw_pending: bool = kani::any();
+                if let Some(grant) = acc.take_after_batch(saw_pending, false) {
+                    oracle_released += grant;
+                }
+                if saw_pending {
+                    assert!(acc.unreleased() == 0);
+                }
+            }
+            _ => {
+                if let Some(grant) = acc.take_after_batch(false, true) {
+                    oracle_released += grant;
+                }
+                assert!(acc.unreleased() == 0);
+                assert!(oracle_released == oracle_recorded);
+            }
+        }
+        assert!(acc.total_recorded() == oracle_recorded);
+        assert!(acc.total_released() == oracle_released);
+        assert!(acc.total_released() + acc.unreleased() == acc.total_recorded());
+    }
+    if let Some(grant) = acc.take_all() {
+        oracle_released += grant;
+    }
+    assert!(acc.unreleased() == 0);
+    assert!(oracle_released == oracle_recorded);
+}

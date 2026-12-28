@@ -123,7 +123,7 @@ pub(super) async fn serve(
         const RELEASE_BATCH_BYTES: usize = 64 * 1024;
         let mut pending: VecDeque<Bytes> = VecDeque::with_capacity(MAX_WRITEV_CHUNKS);
         let mut body_eof = false;
-        let mut unreleased_capacity = 0usize;
+        let mut flow_release = super::flow_batch::FlowReleaseAccumulator::new(RELEASE_BATCH_BYTES);
 
         loop {
             while !body_eof && pending.len() < MAX_WRITEV_CHUNKS {
@@ -140,11 +140,10 @@ pub(super) async fn serve(
                     std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(PollChunk::Eof)),
                     std::task::Poll::Pending => {
                         if pending.is_empty() {
-                            if unreleased_capacity > 0 {
-                                let grant = std::mem::take(&mut unreleased_capacity);
-                                if let Err(err) = body.flow_control().release_capacity(grant) {
-                                    return std::task::Poll::Ready(Err(err));
-                                }
+                            if let Some(grant) = flow_release.take_all()
+                                && let Err(err) = body.flow_control().release_capacity(grant)
+                            {
+                                return std::task::Poll::Ready(Err(err));
                             }
                             std::task::Poll::Pending
                         } else {
@@ -188,7 +187,7 @@ pub(super) async fn serve(
                         "failed to write whole buffer",
                     )));
                 }
-                unreleased_capacity += written;
+                flow_release.record(written);
                 let mut consumed = written;
                 while consumed > 0 {
                     let front = pending.front_mut().expect("written bounded by queued");
@@ -202,13 +201,12 @@ pub(super) async fn serve(
                 }
             }
             activity.touch();
-            if unreleased_capacity >= RELEASE_BATCH_BYTES {
-                body.flow_control()
-                    .release_capacity(std::mem::take(&mut unreleased_capacity))?;
+            if let Some(grant) = flow_release.take_after_batch(false, false) {
+                body.flow_control().release_capacity(grant)?;
             }
         }
-        if unreleased_capacity > 0 {
-            body.flow_control().release_capacity(unreleased_capacity)?;
+        if let Some(grant) = flow_release.take_all() {
+            body.flow_control().release_capacity(grant)?;
         }
         target_write.shutdown().await.map_err(RelayError::Target)
     };

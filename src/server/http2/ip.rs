@@ -248,7 +248,7 @@ pub(super) async fn serve(
         let mut overflow_tun: Vec<Vec<u8>> = Vec::new();
         let mut ptb_encoded = BytesMut::new();
         let has_tun = context.shared.tun.is_some();
-        let mut unreleased_capacity = 0usize;
+        let mut flow_release = super::flow_batch::FlowReleaseAccumulator::new(RESPONSE_BATCH_SIZE);
         loop {
             let mut datagram_error: Option<anyhow::Error> = None;
             let mut control_error: Option<anyhow::Error> = None;
@@ -269,7 +269,7 @@ pub(super) async fn serve(
                         std::task::Poll::Ready(Some(Ok(chunk))) => {
                             any_chunk = true;
                             drained_bytes += chunk.len();
-                            unreleased_capacity += chunk.len();
+                            flow_release.record(chunk.len());
                             let decode_result = decoder.decode_with(
                                 &chunk,
                                 |payload| {
@@ -368,10 +368,8 @@ pub(super) async fn serve(
                                 saw_pending = true;
                                 break;
                             }
-                            if unreleased_capacity > 0
-                                && let Err(error) = body
-                                    .flow_control()
-                                    .release_capacity(std::mem::take(&mut unreleased_capacity))
+                            if let Some(grant) = flow_release.take_all()
+                                && let Err(error) = body.flow_control().release_capacity(grant)
                             {
                                 return std::task::Poll::Ready(Err(error.into()));
                             }
@@ -401,11 +399,8 @@ pub(super) async fn serve(
                     tun.send_batch(&mut tun_send).await?;
                 }
             }
-            if unreleased_capacity >= RESPONSE_BATCH_SIZE || saw_pending || saw_eof {
-                let grant = std::mem::take(&mut unreleased_capacity);
-                if grant > 0 {
-                    body.flow_control().release_capacity(grant)?;
-                }
+            if let Some(grant) = flow_release.take_after_batch(saw_pending, saw_eof) {
+                body.flow_control().release_capacity(grant)?;
             }
             if saw_eof {
                 if decoder.is_partial() {
