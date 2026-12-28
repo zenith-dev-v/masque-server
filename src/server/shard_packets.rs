@@ -1250,6 +1250,27 @@ mod cid_tests {
             );
             while server.path_event_next().is_some() {}
 
+            // quiche 0.30.2 retires the previous path's CIDs after migration;
+            // replenish spare SCIDs on both endpoints before migrating back.
+            let mut next_scid_seq = 3u128;
+            while server.scids_left() > 0 {
+                let mut id = [0x70; CONN_ID_LEN];
+                id[0] = next_scid_seq as u8;
+                server
+                    .new_scid(&quiche::ConnectionId::from_ref(&id), next_scid_seq, false)
+                    .unwrap();
+                next_scid_seq += 1;
+            }
+            while client.scids_left() > 0 {
+                let mut id = [0x80; CONN_ID_LEN];
+                id[0] = next_scid_seq as u8;
+                client
+                    .new_scid(&quiche::ConnectionId::from_ref(&id), next_scid_seq, false)
+                    .unwrap();
+                next_scid_seq += 1;
+            }
+            exchange(&mut client, &mut server, false, &mut buf);
+
             // Migrate back to `initial_peer`, whose cached Pmtud state has `Some(1450)`.
             client.migrate_source(initial_peer).unwrap();
             client.stream_send(4, b"back-initial", true).unwrap();
