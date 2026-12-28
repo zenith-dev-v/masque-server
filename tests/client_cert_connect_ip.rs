@@ -619,9 +619,9 @@ impl Client {
         let new_local = replacement.local_addr()?;
         let peer = self.socket.peer_addr()?;
         let returning = self.quic.is_path_validated(new_local, peer) == Ok(true);
-        if !returning {
-            self.publish_spare_connection_id()?;
-        }
+        // quiche 0.30.2 retires the previous path's CIDs after migration, so
+        // replenish spare SCIDs even when returning to a validated path.
+        self.publish_spare_connection_id()?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -635,6 +635,7 @@ impl Client {
                 }
                 Err(quiche::Error::OutOfIdentifiers) if Instant::now() < deadline => {
                     self.drive()?;
+                    self.publish_spare_connection_id()?;
                 }
                 Err(error) => anyhow::bail!("cannot start QUIC migration: {error}"),
             }
@@ -685,6 +686,7 @@ impl Client {
                     // The server publishes its spare CID immediately after the
                     // handshake; receive until that NEW_CONNECTION_ID arrives.
                     self.drive()?;
+                    self.publish_spare_connection_id()?;
                 }
                 Err(error) => anyhow::bail!("cannot start QUIC migration: {error}"),
             }

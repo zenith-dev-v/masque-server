@@ -355,6 +355,7 @@ impl Client {
                 }
                 Err(quiche::Error::OutOfIdentifiers) if Instant::now() < deadline => {
                     self.drive()?;
+                    self.publish_spare_connection_id()?;
                 }
                 Err(error) => bail!("cannot start QUIC migration: {error}"),
             }
