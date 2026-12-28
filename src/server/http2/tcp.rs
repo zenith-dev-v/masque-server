@@ -188,6 +188,10 @@ pub(super) async fn serve(
                     )));
                 }
                 flow_release.record(written);
+                activity.touch();
+                if let Some(grant) = flow_release.take_after_batch(false, false) {
+                    body.flow_control().release_capacity(grant)?;
+                }
                 let mut consumed = written;
                 while consumed > 0 {
                     let front = pending.front_mut().expect("written bounded by queued");
@@ -199,10 +203,6 @@ pub(super) async fn serve(
                         consumed = 0;
                     }
                 }
-            }
-            activity.touch();
-            if let Some(grant) = flow_release.take_after_batch(false, false) {
-                body.flow_control().release_capacity(grant)?;
             }
         }
         if let Some(grant) = flow_release.take_all() {

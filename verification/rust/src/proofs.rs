@@ -3485,4 +3485,26 @@ fn h2_flow_control_release_conservation() {
     }
     assert!(acc.unreleased() == 0);
     assert!(oracle_released == oracle_recorded);
+
+    // Partial vectored writes inside one batch must refresh activity on every
+    // non-zero progress step so slow consumers never trigger a false idle timeout.
+    let idle_timeout_ms: u64 = kani::any();
+    kani::assume((1..=10_000).contains(&idle_timeout_ms));
+    let mut last_activity_ms: u64 = 0;
+    let mut now_ms: u64 = 0;
+    for _step in 0..3 {
+        let gap_ms: u64 = kani::any();
+        kani::assume(gap_ms < idle_timeout_ms);
+        let written: usize = kani::any();
+        kani::assume(written > 0);
+        now_ms += gap_ms;
+        assert!(now_ms - last_activity_ms < idle_timeout_ms);
+        last_activity_ms =
+            h2_flow_batch::partial_write_refreshes_activity(written, now_ms, last_activity_ms);
+        assert!(last_activity_ms == now_ms);
+    }
+    assert!(
+        h2_flow_batch::partial_write_refreshes_activity(0, now_ms + 1, last_activity_ms)
+            == last_activity_ms
+    );
 }
