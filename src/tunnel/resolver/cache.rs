@@ -1,5 +1,7 @@
 //! Bounded, TTL-clamped shared DNS cache with cancel-safe in-flight coalescing.
 
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -18,6 +20,49 @@ use crate::dns::RecordType;
 pub(super) struct CacheKey {
     pub(super) name: String,
     pub(super) qtype: RecordType,
+}
+
+trait CacheKeyRef {
+    fn as_parts(&self) -> (&str, RecordType);
+}
+
+impl CacheKeyRef for CacheKey {
+    #[inline]
+    fn as_parts(&self) -> (&str, RecordType) {
+        (self.name.as_str(), self.qtype)
+    }
+}
+
+struct BorrowedCacheKey<'a>(&'a str, RecordType);
+
+impl CacheKeyRef for BorrowedCacheKey<'_> {
+    #[inline]
+    fn as_parts(&self) -> (&str, RecordType) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn CacheKeyRef + 'a> for CacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn CacheKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn CacheKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn CacheKeyRef + '_ {}
+
+impl Hash for dyn CacheKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_parts().hash(state);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,19 +217,26 @@ impl SharedDnsCache {
     }
 
     pub(super) fn get(&self, name: &str, qtype: RecordType, now: Instant) -> Option<CacheValue> {
-        let key = CacheKey {
-            name: name.to_owned(),
-            qtype,
-        };
-        self.inner.get(&key, now)
+        let lookup = BorrowedCacheKey(name, qtype);
+        self.inner.get_by(&lookup as &dyn CacheKeyRef, now)
     }
 
     pub(super) fn lookup_or_join(
         &self,
-        key: CacheKey,
+        name: &str,
+        qtype: RecordType,
         now: Instant,
     ) -> LookupDecision<CacheValue, SharedLeaderGuard, InFlightWaiter> {
-        match CoalesceCache::lookup_or_join(&self.inner, key, now) {
+        let lookup = BorrowedCacheKey(name, qtype);
+        match CoalesceCache::lookup_or_join_with(
+            &self.inner,
+            &lookup as &dyn CacheKeyRef,
+            || CacheKey {
+                name: name.to_owned(),
+                qtype,
+            },
+            now,
+        ) {
             LookupDecision::Hit(value) => LookupDecision::Hit(value),
             LookupDecision::Leader(inner) => LookupDecision::Leader(SharedLeaderGuard {
                 inner,
@@ -244,5 +296,40 @@ impl SharedDnsCache {
     #[cfg(test)]
     pub(super) fn in_flight_len(&self) -> usize {
         self.inner.in_flight_len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fxhash::FxHashMap;
+
+    #[test]
+    fn borrowed_cache_key_matches_owned_hash_and_equality() {
+        let mut map = FxHashMap::default();
+        for (idx, (name, qtype)) in [
+            ("alpha.example.test", RecordType::A),
+            ("alpha.example.test", RecordType::Aaaa),
+            ("beta.example.test", RecordType::A),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            map.insert(
+                CacheKey {
+                    name: name.to_owned(),
+                    qtype,
+                },
+                idx,
+            );
+        }
+        let k1 = BorrowedCacheKey("alpha.example.test", RecordType::A);
+        let k2 = BorrowedCacheKey("alpha.example.test", RecordType::Aaaa);
+        let k3 = BorrowedCacheKey("beta.example.test", RecordType::A);
+        let k_miss = BorrowedCacheKey("missing.example.test", RecordType::A);
+        assert_eq!(map.get(&k1 as &dyn CacheKeyRef), Some(&0));
+        assert_eq!(map.get(&k2 as &dyn CacheKeyRef), Some(&1));
+        assert_eq!(map.get(&k3 as &dyn CacheKeyRef), Some(&2));
+        assert_eq!(map.get(&k_miss as &dyn CacheKeyRef), None);
     }
 }

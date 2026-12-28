@@ -3,9 +3,10 @@
 //! Uses `crate::shared_sync` so Loom verifies the exact production critical
 //! sections and RAII guard lifecycle without duplicating synchronization logic.
 
+use std::borrow::Borrow;
 use std::hash::Hash;
 
-use super::cache_core::{CacheIndex, LruTable};
+use super::cache_core::{CacheIndex, CacheIndexBorrow, LruTable};
 use crate::fxhash::FxHashMap;
 use crate::shared_sync::{Arc, Mutex};
 
@@ -25,6 +26,16 @@ impl<K: Eq + Hash> CacheIndex<K> for FxHashMap<K, usize> {
     #[cfg(kani)]
     fn len_slots(&self) -> usize {
         self.len()
+    }
+}
+
+impl<K: Eq + Hash> CacheIndexBorrow<K> for FxHashMap<K, usize> {
+    fn get_slot_borrowed<Q>(&self, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Eq + Hash,
+    {
+        self.get(key).copied()
     }
 }
 
@@ -169,12 +180,21 @@ where
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get(&self, key: &K, now: T) -> Option<V> {
+        self.get_by(key, now)
+    }
+
+    pub(crate) fn get_by<Q>(&self, key: &Q, now: T) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Eq + Hash,
+    {
         self.state
             .lock()
             .expect("DNS cache poisoned")
             .table
-            .get(key, now)
+            .get_borrowed(key, now)
             .cloned()
     }
 
@@ -196,18 +216,33 @@ where
             .remove(key)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn lookup_or_join(
         cache: &Arc<Self>,
         key: K,
         now: T,
     ) -> LookupDecision<V, LeaderGuard<K, V, T, O, F>, F::Waiter> {
+        Self::lookup_or_join_with(cache, &key, || key.clone(), now)
+    }
+
+    pub(crate) fn lookup_or_join_with<Q>(
+        cache: &Arc<Self>,
+        lookup: &Q,
+        make_key: impl FnOnce() -> K,
+        now: T,
+    ) -> LookupDecision<V, LeaderGuard<K, V, T, O, F>, F::Waiter>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Eq + Hash,
+    {
         let mut state = cache.state.lock().expect("DNS cache poisoned");
-        if let Some(hit) = state.table.get(&key, now).cloned() {
+        if let Some(hit) = state.table.get_borrowed(lookup, now).cloned() {
             return LookupDecision::Hit(hit);
         }
-        if let Some(existing) = state.in_flight.get(&key) {
+        if let Some(existing) = state.in_flight.get(lookup) {
             return LookupDecision::Follower(F::subscribe(existing));
         }
+        let key = make_key();
         let flight = Arc::new(F::new_flight());
         let registered = if state.in_flight.len() < cache.max_in_flight {
             state.in_flight.insert(key.clone(), Arc::clone(&flight));

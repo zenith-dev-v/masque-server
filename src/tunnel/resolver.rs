@@ -20,7 +20,7 @@ mod strategy;
 mod system_files;
 mod transport;
 
-use self::cache::{CacheKey, CacheValue, InFlightOutcome, SharedDnsCache};
+use self::cache::{CacheValue, InFlightOutcome, SharedDnsCache};
 use self::cache_core::{
     CacheFamilyOrder, CachedDualStackDecision, CachedFamilyState, resolve_cached_dual_stack,
 };
@@ -551,11 +551,7 @@ async fn query_qtype_cached(
 
     loop {
         let now = tokio::time::Instant::now();
-        let key = CacheKey {
-            name: host.to_owned(),
-            qtype,
-        };
-        match cache.lookup_or_join(key, now) {
+        match cache.lookup_or_join(host, qtype, now) {
             LookupDecision::Hit(hit) => {
                 return Ok(match hit {
                     CacheValue::Addresses(addrs) => FailoverOutcome {
@@ -1589,11 +1585,16 @@ mod tests {
         qcfg.set_initial_max_data(256 * 1024);
         qcfg.set_initial_max_stream_data_bidi_local(65_538);
         qcfg.set_initial_max_stream_data_bidi_remote(65_538);
+        let doq_handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let doq_handshakes_srv = Arc::clone(&doq_handshakes);
         let doq_task = tokio::spawn(async move {
-            let mut conns: std::collections::HashMap<
-                SocketAddr,
-                (quiche::Connection, Vec<u8>, bool),
-            > = std::collections::HashMap::new();
+            struct MockDoqConn {
+                quic: quiche::Connection,
+                reqs: std::collections::HashMap<u64, Vec<u8>>,
+                replied: std::collections::HashSet<u64>,
+            }
+            let mut conns: std::collections::HashMap<SocketAddr, MockDoqConn> =
+                std::collections::HashMap::new();
             let mut next_scid: u64 = 1;
             let mut in_buf = [0_u8; 2048];
             let mut out_buf = [0_u8; 1350];
@@ -1601,46 +1602,58 @@ mod tests {
             loop {
                 tokio::select! {
                     Ok((len, peer)) = doq_socket.recv_from(&mut in_buf) => {
-                        let (c, req_bytes, replied) = conns.entry(peer).or_insert_with(|| {
+                        let entry = conns.entry(peer).or_insert_with(|| {
+                            doq_handshakes_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let _hdr = quiche::Header::from_slice(&mut in_buf[..len], 16).unwrap();
                             let mut scid_bytes = [0_u8; 16];
                             scid_bytes[..8].copy_from_slice(&next_scid.to_be_bytes());
                             next_scid += 1;
                             let scid = quiche::ConnectionId::from_ref(&scid_bytes);
                             let c = quiche::accept(&scid, None, doq_addr, peer, &mut qcfg).unwrap();
-                            (c, Vec::new(), false)
+                            MockDoqConn {
+                                quic: c,
+                                reqs: std::collections::HashMap::new(),
+                                replied: std::collections::HashSet::new(),
+                            }
                         });
-                        let _ = c.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: doq_addr });
-                        if !*replied && c.is_established() {
-                            while let Ok((n, _fin)) = c.stream_recv(0, &mut stream_buf) {
-                                req_bytes.extend_from_slice(&stream_buf[..n]);
-                                if req_bytes.len() >= 2 {
-                                    let qlen = usize::from(u16::from_be_bytes([req_bytes[0], req_bytes[1]]));
-                                    if req_bytes.len() >= 2 + qlen {
-                                        let resp = mock_dns_answer(&req_bytes[2..2 + qlen], v4, v6, false);
-                                        let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
-                                        framed.extend_from_slice(&resp);
-                                        let _ = c.stream_send(0, &framed, true);
-                                        *replied = true;
-                                        break;
+                        let _ = entry.quic.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: doq_addr });
+                        if entry.quic.is_established() {
+                            let readable: Vec<u64> = entry.quic.readable().collect();
+                            for sid in readable {
+                                if entry.replied.contains(&sid) {
+                                    continue;
+                                }
+                                let req_bytes = entry.reqs.entry(sid).or_default();
+                                while let Ok((n, _fin)) = entry.quic.stream_recv(sid, &mut stream_buf) {
+                                    req_bytes.extend_from_slice(&stream_buf[..n]);
+                                    if req_bytes.len() >= 2 {
+                                        let qlen = usize::from(u16::from_be_bytes([req_bytes[0], req_bytes[1]]));
+                                        if req_bytes.len() >= 2 + qlen {
+                                            let resp = mock_dns_answer(&req_bytes[2..2 + qlen], v4, v6, false);
+                                            let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
+                                            framed.extend_from_slice(&resp);
+                                            let _ = entry.quic.stream_send(sid, &framed, true);
+                                            entry.replied.insert(sid);
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
-                        while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                        while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
                             let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
                         }
-                        if c.is_closed() {
+                        if entry.quic.is_closed() {
                             conns.remove(&peer);
                         }
                     }
                     () = tokio::time::sleep(Duration::from_millis(20)) => {
-                        conns.retain(|_, (c, _, _)| {
-                            c.on_timeout();
-                            !c.is_closed()
+                        conns.retain(|_, entry| {
+                            entry.quic.on_timeout();
+                            !entry.quic.is_closed()
                         });
-                        for (c, _, _) in conns.values_mut() {
-                            while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                        for entry in conns.values_mut() {
+                            while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
                                 let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
                             }
                         }
@@ -1670,6 +1683,18 @@ mod tests {
                 SocketAddr::new(IpAddr::V6(v6), 443)
             ]
         );
+        // Sequential and concurrent DoQ lookups must reuse one QUIC connection.
+        let (r1, r2) = tokio::join!(
+            doq_resolver.lookup("doq-a.example.test".into(), 443),
+            doq_resolver.lookup("doq-b.example.test".into(), 443),
+        );
+        assert_eq!(r1.unwrap(), addrs);
+        assert_eq!(r2.unwrap(), addrs);
+        assert_eq!(
+            doq_handshakes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "DoQ upstream should multiplex queries over a single QUIC connection"
+        );
 
         let bad_doq_dns = DnsSection {
             mode: DnsMode::Async,
@@ -1692,6 +1717,126 @@ mod tests {
         dot_task.abort();
         doh_task.abort();
         h1_task.abort();
+        doq_task.abort();
+    }
+
+    #[tokio::test]
+    async fn doq_upstream_reconnects_transparently_after_server_close() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 91);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x91);
+        let dir = ScratchDir::new("doq-reconnect");
+        let (ca_path, cert_path, key_path) =
+            generate_ca_and_leaf(&dir.0, "dns.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let doq_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let doq_addr = doq_socket.local_addr().unwrap();
+        let mut qcfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        qcfg.load_cert_chain_from_pem_file(cert_path.to_str().unwrap())
+            .unwrap();
+        qcfg.load_priv_key_from_pem_file(key_path.to_str().unwrap())
+            .unwrap();
+        qcfg.set_application_protos(&[b"doq"]).unwrap();
+        qcfg.set_initial_max_streams_bidi(8);
+        qcfg.set_initial_max_data(256 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_local(65_538);
+        qcfg.set_initial_max_stream_data_bidi_remote(65_538);
+        let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handshakes_srv = Arc::clone(&handshakes);
+        let doq_task = tokio::spawn(async move {
+            let mut conns: std::collections::HashMap<
+                SocketAddr,
+                (quiche::Connection, Vec<u8>, bool),
+            > = std::collections::HashMap::new();
+            let mut next_scid: u64 = 1;
+            let mut in_buf = [0_u8; 2048];
+            let mut out_buf = [0_u8; 1350];
+            let mut stream_buf = [0_u8; 4096];
+            loop {
+                tokio::select! {
+                    Ok((len, peer)) = doq_socket.recv_from(&mut in_buf) => {
+                        let (c, req_bytes, replied) = conns.entry(peer).or_insert_with(|| {
+                            handshakes_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _hdr = quiche::Header::from_slice(&mut in_buf[..len], 16).unwrap();
+                            let mut scid_bytes = [0_u8; 16];
+                            scid_bytes[..8].copy_from_slice(&next_scid.to_be_bytes());
+                            next_scid += 1;
+                            let scid = quiche::ConnectionId::from_ref(&scid_bytes);
+                            let c = quiche::accept(&scid, None, doq_addr, peer, &mut qcfg).unwrap();
+                            (c, Vec::new(), false)
+                        });
+                        let _ = c.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: doq_addr });
+                        if !*replied && c.is_established() {
+                            while let Ok((n, _fin)) = c.stream_recv(0, &mut stream_buf) {
+                                req_bytes.extend_from_slice(&stream_buf[..n]);
+                                if req_bytes.len() >= 2 {
+                                    let qlen = usize::from(u16::from_be_bytes([req_bytes[0], req_bytes[1]]));
+                                    if req_bytes.len() >= 2 + qlen {
+                                        let resp = mock_dns_answer(&req_bytes[2..2 + qlen], v4, v6, false);
+                                        let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
+                                        framed.extend_from_slice(&resp);
+                                        let _ = c.stream_send(0, &framed, true);
+                                        while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                                            let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
+                                        }
+                                        let _ = c.close(true, 0x0, b"done");
+                                        *replied = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                            let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
+                        }
+                        if c.is_closed() {
+                            conns.remove(&peer);
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                        conns.retain(|_, (c, _, _)| {
+                            c.on_timeout();
+                            !c.is_closed()
+                        });
+                        for (c, _, _) in conns.values_mut() {
+                            while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                                let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let doq_dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 3,
+            use_hosts_file: false,
+            ca_cert_path: Some(ca_path),
+            upstreams: vec![format!("quic://{doq_addr}#dns.example.test")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&doq_dns).unwrap().connection();
+        let expected = vec![SocketAddr::new(IpAddr::V4(v4), 443)];
+        assert_eq!(
+            resolver
+                .lookup("one.example.test".into(), 443)
+                .await
+                .unwrap(),
+            expected
+        );
+        // Wait for CONNECTION_CLOSE to settle, then verify the next query reconnects cleanly.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            resolver
+                .lookup("two.example.test".into(), 443)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            handshakes.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "DoQ upstream must open a fresh connection after server close"
+        );
         doq_task.abort();
     }
 
@@ -2791,14 +2936,13 @@ mod tests {
         let cache = Arc::new(SharedDnsCache::new(16, 60, 30, 64));
         let now = tokio::time::Instant::now();
         for i in 0..64u32 {
-            let key = CacheKey {
-                name: format!("race-{i}.example.test"),
-                qtype: RecordType::A,
-            };
-            let LookupDecision::Leader(leader) = cache.lookup_or_join(key.clone(), now) else {
+            let name = format!("race-{i}.example.test");
+            let LookupDecision::Leader(leader) = cache.lookup_or_join(&name, RecordType::A, now)
+            else {
                 panic!("first caller must be leader");
             };
-            let LookupDecision::Follower(waiter) = cache.lookup_or_join(key, now) else {
+            let LookupDecision::Follower(waiter) = cache.lookup_or_join(&name, RecordType::A, now)
+            else {
                 panic!("second caller must be follower");
             };
             let addrs: Arc<[IpAddr]> = Arc::from(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);

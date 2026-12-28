@@ -128,6 +128,16 @@ pub(crate) trait CacheIndex<K> {
     fn len_slots(&self) -> usize;
 }
 
+/// Optional borrowed-key lookup extension for [`CacheIndex`] so cache hits can
+/// avoid allocating an owned key (such as `String`). Kept separate from
+/// [`CacheIndex`] so Kani fixed-array maps remain unchanged.
+pub(crate) trait CacheIndexBorrow<K>: CacheIndex<K> {
+    fn get_slot_borrowed<Q>(&self, key: &Q) -> Option<usize>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash;
+}
+
 /// Slot arena storage abstraction allowing `Vec` in production and fixed
 /// stack storage under Kani without duplicating `LruTable`.
 pub(crate) trait SlotStore<T> {
@@ -265,10 +275,7 @@ where
         self.max_entries
     }
 
-    /// Return the value for `key` if present and unexpired at `now`, promoting it
-    /// to MRU. Expired entries are evicted on read.
-    pub(crate) fn get(&mut self, key: &K, now: T) -> Option<&V> {
-        let idx = self.index.get_slot(key)?;
+    fn get_slot_idx(&mut self, idx: usize, now: T) -> Option<&V> {
         let expired = self.slots.get(idx).is_some_and(|s| now >= s.expires_at);
         if expired {
             self.remove_index(idx);
@@ -276,6 +283,26 @@ where
         }
         self.move_to_front(idx);
         self.slots.get(idx).map(|s| &s.value)
+    }
+
+    /// Return the value for `key` if present and unexpired at `now`, promoting it
+    /// to MRU. Expired entries are evicted on read.
+    #[cfg_attr(not(kani), allow(dead_code))]
+    pub(crate) fn get(&mut self, key: &K, now: T) -> Option<&V> {
+        let idx = self.index.get_slot(key)?;
+        self.get_slot_idx(idx, now)
+    }
+
+    /// Borrowed-key variant of [`Self::get`] avoiding owned key allocation on
+    /// cache hits and misses.
+    pub(crate) fn get_borrowed<Q>(&mut self, key: &Q, now: T) -> Option<&V>
+    where
+        M: CacheIndexBorrow<K>,
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        let idx = self.index.get_slot_borrowed(key)?;
+        self.get_slot_idx(idx, now)
     }
 
     /// Remove `key` if present, returning whether an entry was evicted.
