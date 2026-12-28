@@ -1134,7 +1134,12 @@
         "dns_coalesce_leader_cancel_wakes_and_elects_replacement",
         "dns_coalesce_zero_ttl_invalidates_stale_and_never_caches",
         "dns_coalesce_error_and_incomplete_never_cached_and_propagate",
-        "dns_coalesce_in_flight_cap_and_follower_drop_safety"
+        "dns_coalesce_in_flight_cap_and_follower_drop_safety",
+        "borrowed_cache_key_matches_owned_hash_and_equality",
+        "doq_upstream_reconnects_transparently_after_server_close",
+        "dst_doq_mux_core_chaos_64_seeds",
+        "doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen",
+        "doq_slot_retry_policy_never_retries_fresh_or_invalid_data"
       ],
       "evidence": [
         "verification/models/DnsCache.lean",
@@ -1354,9 +1359,29 @@
         "dns_coalesce_leader_cancel_wakes_and_elects_replacement",
         "dns_coalesce_zero_ttl_invalidates_stale_and_never_caches",
         "dns_coalesce_error_and_incomplete_never_cached_and_propagate",
-        "dns_coalesce_in_flight_cap_and_follower_drop_safety"
+        "dns_coalesce_in_flight_cap_and_follower_drop_safety",
+        "borrowed_cache_key_matches_owned_hash_and_equality",
+        "doq_upstream_reconnects_transparently_after_server_close",
+        "dst_doq_mux_core_chaos_64_seeds",
+        "doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen",
+        "doq_slot_retry_policy_never_retries_fresh_or_invalid_data"
       ],
       "scope": "bounded Loom over production src/tunnel/resolver/coalesce.rs and cache_core.rs (max_threads=3, preemption_bound=2) plus Tokio rapid-race watch wakeup tests"
+    },
+    {
+      "source": "src/tunnel/resolver/doq_slot.rs",
+      "component": "DoqSlotState / DoqMuxCore",
+      "contract": "Generation-guarded single-slot DoQ connection reuse ensures concurrent cold dials converge on one handle, stale failures never evict fresher generations, fresh cold dials and DNS-level InvalidData never retry, and DoqMuxCore isolates single-stream malformed frames while draining all waiters on fatal close.",
+      "tests": [
+        "doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen",
+        "doq_slot_retry_policy_never_retries_fresh_or_invalid_data",
+        "dst_doq_mux_core_chaos_64_seeds",
+        "dst_doq_handshake_cancellation_and_response_boundaries_64_seeds",
+        "doq_handshake_drops_cancelled_queries_and_bounds_queue",
+        "doq_driver_reaps_cancelled_queries_during_handshake_and_recovers_from_full_queue",
+        "doq_rejects_multi_response_and_trailing_bytes_and_accepts_delayed_fin"
+      ],
+      "scope": "bounded Loom over production src/tunnel/resolver/doq_slot.rs, Kani queue-cap and RFC 9250 §4.3.3 frame-boundary invariants over src/tunnel/resolver/doq_state.rs (inside dns_cache_fast_path_and_dual_stack_consistency), 64-seed SplitMix64 Sans-IO DSTs, direct production DoQ driver tests covering queue high-watermark, pre-handshake cancellation reaping, and full-queue backpressure recovery, and live loopback DoQ tests covering multi-response/trailing-byte rejection and delayed FIN"
     },
     {
       "source": "src/tunnel/udp.rs",

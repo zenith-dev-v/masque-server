@@ -84,3 +84,13 @@ fn dns_coalesce_error_and_incomplete_never_cached_and_propagate() {
 fn dns_coalesce_in_flight_cap_and_follower_drop_safety() {
     concurrency::dns_coalesce_in_flight_cap_and_follower_drop_safety();
 }
+
+#[test]
+fn doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen() {
+    concurrency::doq_slot_concurrent_install_and_stale_eviction_never_drops_fresh_gen();
+}
+
+#[test]
+fn doq_slot_retry_policy_never_retries_fresh_or_invalid_data() {
+    concurrency::doq_slot_retry_policy_never_retries_fresh_or_invalid_data();
+}

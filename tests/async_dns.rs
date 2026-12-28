@@ -287,7 +287,12 @@ async fn spawn_doq_dns(zone: DnsZone, cert: &Path, key: &Path) -> (SocketAddr, J
     cfg.set_initial_max_stream_data_bidi_remote(65_538);
 
     let task = tokio::spawn(async move {
-        let mut conns: HashMap<SocketAddr, (quiche::Connection, Vec<u8>, bool)> = HashMap::new();
+        struct MockDoqConn {
+            quic: quiche::Connection,
+            reqs: HashMap<u64, Vec<u8>>,
+            replied: std::collections::HashSet<u64>,
+        }
+        let mut conns: HashMap<SocketAddr, MockDoqConn> = HashMap::new();
         let mut next_scid: u64 = 1;
         let mut in_buf = [0_u8; 2048];
         let mut out_buf = [0_u8; 1350];
@@ -295,46 +300,57 @@ async fn spawn_doq_dns(zone: DnsZone, cert: &Path, key: &Path) -> (SocketAddr, J
         loop {
             tokio::select! {
                 Ok((len, peer)) = sock.recv_from(&mut in_buf) => {
-                        let (c, req, replied) = conns.entry(peer).or_insert_with(|| {
+                        let entry = conns.entry(peer).or_insert_with(|| {
                             let _ = quiche::Header::from_slice(&mut in_buf[..len], 16).unwrap();
                             let mut scid_bytes = [0_u8; 16];
                             scid_bytes[..8].copy_from_slice(&next_scid.to_be_bytes());
                             next_scid += 1;
                             let scid = quiche::ConnectionId::from_ref(&scid_bytes);
                             let c = quiche::accept(&scid, None, addr, peer, &mut cfg).unwrap();
-                            (c, Vec::new(), false)
+                            MockDoqConn {
+                                quic: c,
+                                reqs: HashMap::new(),
+                                replied: std::collections::HashSet::new(),
+                            }
                         });
-                        let _ = c.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: addr });
-                        if !*replied && c.is_established() {
-                            while let Ok((n, _)) = c.stream_recv(0, &mut stream_buf) {
-                                req.extend_from_slice(&stream_buf[..n]);
-                                if req.len() >= 2 {
-                                    let qlen = usize::from(u16::from_be_bytes([req[0], req[1]]));
-                                    if req.len() >= 2 + qlen {
-                                        let resp = zone.build_answer(&req[2..2 + qlen]);
-                                        let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
-                                        framed.extend_from_slice(&resp);
-                                        let _ = c.stream_send(0, &framed, true);
-                                        *replied = true;
-                                        break;
+                        let _ = entry.quic.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: addr });
+                        if entry.quic.is_established() {
+                            let readable: Vec<u64> = entry.quic.readable().collect();
+                            for sid in readable {
+                                if entry.replied.contains(&sid) {
+                                    continue;
+                                }
+                                let req = entry.reqs.entry(sid).or_default();
+                                while let Ok((n, _)) = entry.quic.stream_recv(sid, &mut stream_buf) {
+                                    req.extend_from_slice(&stream_buf[..n]);
+                                    if req.len() >= 2 {
+                                        let qlen = usize::from(u16::from_be_bytes([req[0], req[1]]));
+                                        if req.len() >= 2 + qlen {
+                                            let resp = zone.build_answer(&req[2..2 + qlen]);
+                                            let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
+                                            framed.extend_from_slice(&resp);
+                                            let _ = entry.quic.stream_send(sid, &framed, true);
+                                            entry.replied.insert(sid);
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
-                        while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                        while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
                             let _ = sock.send_to(&out_buf[..n], to_info.to).await;
                         }
-                        if c.is_closed() {
+                        if entry.quic.is_closed() {
                             conns.remove(&peer);
                         }
                 }
                 () = tokio::time::sleep(Duration::from_millis(20)) => {
-                    conns.retain(|_, (c, _, _)| {
-                        c.on_timeout();
-                        !c.is_closed()
+                    conns.retain(|_, entry| {
+                        entry.quic.on_timeout();
+                        !entry.quic.is_closed()
                     });
-                    for (c, _, _) in conns.values_mut() {
-                        while let Ok((n, to_info)) = c.send(&mut out_buf) {
+                    for entry in conns.values_mut() {
+                        while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
                             let _ = sock.send_to(&out_buf[..n], to_info.to).await;
                         }
                     }

@@ -14,9 +14,11 @@ use boring::x509::X509;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::cache_core::{HttpAge, apply_http_age_to_ttl, merge_http_age_header};
+use super::doq_slot::DoqSlotState;
+use super::doq_state::{DoqFrameError, DoqMuxCore, DoqPending, DoqRecvStep};
 use crate::config::{DnsProtocol, DnsUpstream};
 use crate::dns::{
     DnsResponse, DnsWireError, MAX_DNS_TCP_MESSAGE, MAX_DNS_UDP_PACKET, RecordType,
@@ -27,6 +29,8 @@ const MAX_DOT_IDLE_CONNECTIONS: usize = 8;
 const DOT_IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_HTTP1_HEADER_BYTES: usize = 8 * 1024;
 const DOQ_QUIC_BUFFER_SIZE: usize = 1350;
+const DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DOQ_IN_FLIGHT: usize = 64;
 
 /// Transport failure distinguishing incomplete DNS snapshots from ordinary I/O errors.
 #[derive(Debug)]
@@ -108,7 +112,7 @@ impl UpstreamTransport {
                     .server_name
                     .clone()
                     .unwrap_or_else(|| upstream.address.ip().to_string());
-                let idle_timeout = query_timeout.max(Duration::from_secs(1));
+                let idle_timeout = DOQ_IDLE_TIMEOUT.max(query_timeout);
                 let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)
                     .map_err(|error| anyhow::anyhow!("DoQ config failed: {error}"))?;
                 config.verify_peer(true);
@@ -120,8 +124,8 @@ impl UpstreamTransport {
                 config
                     .set_application_protos(&[b"doq"])
                     .map_err(|error| anyhow::anyhow!("DoQ ALPN failed: {error}"))?;
-                config.set_initial_max_streams_bidi(4);
-                config.set_initial_max_data(256 * 1024);
+                config.set_initial_max_streams_bidi(MAX_DOQ_IN_FLIGHT as u64);
+                config.set_initial_max_data(1024 * 1024);
                 config.set_initial_max_stream_data_bidi_local(65_538);
                 config.set_initial_max_stream_data_bidi_remote(65_538);
                 config.set_max_idle_timeout(idle_timeout.as_millis() as u64);
@@ -129,6 +133,7 @@ impl UpstreamTransport {
                     address: upstream.address,
                     server_name,
                     config: StdMutex::new(config),
+                    conn_slot: DoqSlotState::new(),
                 })))
             }
         }
@@ -823,15 +828,88 @@ fn format_http_authority(host: &str, port: u16) -> String {
     }
 }
 
-/// DNS over QUIC (RFC 9250) upstream backed by `quiche`.
+type DoqWaiter = oneshot::Sender<Result<Vec<u8>, ExchangeError>>;
+
+#[derive(Clone)]
+struct DoqConnHandle {
+    tx: mpsc::Sender<DoqPending<DoqWaiter>>,
+}
+
+impl DoqConnHandle {
+    async fn send(&self, framed_query: Vec<u8>) -> Result<Vec<u8>, ExchangeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(DoqPending {
+                framed_query,
+                waiter: reply_tx,
+            })
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "DoQ connection driver closed"))?;
+        reply_rx.await.map_err(|_| {
+            io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "DoQ query cancelled or closed",
+            )
+        })?
+    }
+}
+
+/// DNS over QUIC (RFC 9250) upstream backed by `quiche` with persistent
+/// multiplexed connection reuse.
 pub(crate) struct DoqUpstream {
     address: SocketAddr,
     server_name: String,
     config: StdMutex<quiche::Config>,
+    conn_slot: DoqSlotState<DoqConnHandle>,
 }
 
 impl DoqUpstream {
     async fn exchange(&self, host: &str, qtype: RecordType) -> Result<DnsResponse, ExchangeError> {
+        // RFC 9250 §4.2.1 requires DNS Message ID 0 for DoQ queries.
+        let query = encode_dns_query(0, host, qtype)?;
+        let query_len = u16::try_from(query.len()).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidInput, "DNS query exceeds 65535 bytes")
+        })?;
+        let mut framed_query = Vec::with_capacity(2 + query.len());
+        framed_query.extend_from_slice(&query_len.to_be_bytes());
+        framed_query.extend_from_slice(&query);
+
+        let (used_gen, handle, was_cached) = self.get_or_connect().await?;
+        match handle.send(framed_query.clone()).await {
+            Ok(raw) => return decode_dns_response(&raw, 0, host, qtype),
+            Err(error) => {
+                let is_invalid = error.is_invalid_data();
+                if !is_invalid {
+                    self.conn_slot.evict_if_generation(used_gen);
+                }
+                if !DoqSlotState::<DoqConnHandle>::should_retry(was_cached, is_invalid) {
+                    return Err(error);
+                }
+            }
+        }
+
+        let (generation, handle, _) = self.get_or_connect().await?;
+        let raw = match handle.send(framed_query).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                if !error.is_invalid_data() {
+                    self.conn_slot.evict_if_generation(generation);
+                }
+                return Err(error);
+            }
+        };
+        decode_dns_response(&raw, 0, host, qtype)
+    }
+
+    async fn get_or_connect(&self) -> io::Result<(u64, DoqConnHandle, bool)> {
+        if let Some((generation, handle)) = self.conn_slot.get() {
+            return Ok((generation, handle, true));
+        }
+        let candidate = self.connect().await?;
+        Ok(self.conn_slot.install_or_get(candidate))
+    }
+
+    async fn connect(&self) -> io::Result<DoqConnHandle> {
         let socket = UdpSocket::bind(bind_addr_for(self.address)).await?;
         socket.connect(self.address).await?;
         let local = socket.local_addr()?;
@@ -843,7 +921,7 @@ impl DoqUpstream {
 
         let expected_ip = self.server_name.parse::<IpAddr>().ok();
         let sni = expected_ip.is_none().then_some(self.server_name.as_str());
-        let mut quic = {
+        let quic = {
             let mut config = self
                 .config
                 .lock()
@@ -852,132 +930,339 @@ impl DoqUpstream {
                 .map_err(|error| io::Error::other(format!("DoQ connect failed: {error}")))?
         };
 
-        // RFC 9250 §4.2.1 requires DNS Message ID 0 for DoQ queries.
-        let query = encode_dns_query(0, host, qtype)?;
-        let query_len = u16::try_from(query.len()).map_err(|_| {
-            io::Error::new(ErrorKind::InvalidInput, "DNS query exceeds 65535 bytes")
-        })?;
-        let mut framed_query = Vec::with_capacity(2 + query.len());
-        framed_query.extend_from_slice(&query_len.to_be_bytes());
-        framed_query.extend_from_slice(&query);
+        let (tx, rx) = mpsc::channel(MAX_DOQ_IN_FLIGHT);
+        let peer_addr = self.address;
+        tokio::spawn(async move {
+            run_doq_connection(quic, socket, local, peer_addr, expected_ip, rx).await;
+        });
+        Ok(DoqConnHandle { tx })
+    }
+}
 
-        let mut out_buf = vec![0_u8; DOQ_QUIC_BUFFER_SIZE];
-        let mut in_buf = vec![0_u8; 2048];
-        let mut resp_buf = Vec::new();
-        let mut stream_chunk = vec![0_u8; 4096];
-        let mut cert_verified = false;
-        let mut written = 0usize;
-        let mut query_sent = false;
+fn shutdown_doq_stream(quic: &mut quiche::Connection, stream_id: u64) {
+    let _ = quic.stream_shutdown(stream_id, quiche::Shutdown::Read, 0);
+    let _ = quic.stream_shutdown(stream_id, quiche::Shutdown::Write, 0);
+}
 
-        loop {
-            if quic.is_established() {
-                if !cert_verified {
-                    if let Some(ip) = expected_ip {
-                        verify_peer_ip_san(quic.peer_cert(), ip)?;
-                    }
-                    cert_verified = true;
+fn frame_error_to_exchange(err: DoqFrameError) -> ExchangeError {
+    match err {
+        DoqFrameError::Oversized => {
+            io::Error::new(ErrorKind::InvalidData, "DoQ response exceeds 65535 bytes").into()
+        }
+        DoqFrameError::TooShort => io::Error::new(
+            ErrorKind::InvalidData,
+            "DoQ response shorter than 12-byte header",
+        )
+        .into(),
+        DoqFrameError::Truncated => {
+            io::Error::new(ErrorKind::UnexpectedEof, "truncated DoQ DNS response").into()
+        }
+        DoqFrameError::TrailingData => io::Error::new(
+            ErrorKind::InvalidData,
+            "DoQ response contained trailing data",
+        )
+        .into(),
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DoqDriverStats {
+    max_queued_len: std::sync::atomic::AtomicUsize,
+    current_queued_len: std::sync::atomic::AtomicUsize,
+    max_cancelled_remaining: std::sync::atomic::AtomicUsize,
+    dropped_cancelled_total: std::sync::atomic::AtomicUsize,
+}
+
+async fn run_doq_connection(
+    quic: quiche::Connection,
+    socket: UdpSocket,
+    local: SocketAddr,
+    peer: SocketAddr,
+    expected_ip: Option<IpAddr>,
+    rx: mpsc::Receiver<DoqPending<DoqWaiter>>,
+) {
+    run_doq_connection_inner(
+        quic,
+        socket,
+        local,
+        peer,
+        expected_ip,
+        rx,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+async fn run_doq_connection_inner(
+    mut quic: quiche::Connection,
+    socket: UdpSocket,
+    local: SocketAddr,
+    peer: SocketAddr,
+    expected_ip: Option<IpAddr>,
+    mut rx: mpsc::Receiver<DoqPending<DoqWaiter>>,
+    #[cfg(test)] stats: Option<std::sync::Arc<DoqDriverStats>>,
+) {
+    let mut out_buf = vec![0_u8; DOQ_QUIC_BUFFER_SIZE];
+    let mut in_buf = vec![0_u8; 2048];
+    let mut stream_chunk = vec![0_u8; 4096];
+    let mut cert_verified = false;
+    let mut mux: DoqMuxCore<DoqWaiter> = DoqMuxCore::new(MAX_DOQ_IN_FLIGHT);
+    let mut last_activity = Instant::now();
+
+    loop {
+        // Reap cancelled queued callers even while the QUIC handshake is still pending.
+        #[cfg(test)]
+        let before_reap = mux.queued.len();
+        mux.drop_cancelled_queued(|waiter| waiter.is_closed());
+        #[cfg(test)]
+        if let Some(stats) = stats.as_ref() {
+            let after_reap = mux.queued.len();
+            stats
+                .dropped_cancelled_total
+                .fetch_add(before_reap.saturating_sub(after_reap), Ordering::Relaxed);
+            stats
+                .current_queued_len
+                .store(after_reap, Ordering::Relaxed);
+            stats
+                .max_queued_len
+                .fetch_max(after_reap, Ordering::Relaxed);
+            let remaining_cancelled = mux
+                .queued
+                .iter()
+                .filter(|pending| pending.waiter.is_closed())
+                .count();
+            stats
+                .max_cancelled_remaining
+                .fetch_max(remaining_cancelled, Ordering::Relaxed);
+        }
+        if quic.is_established() {
+            if !cert_verified {
+                if let Some(ip) = expected_ip
+                    && let Err(error) = verify_peer_ip_san(quic.peer_cert(), ip)
+                {
+                    let _ = quic.close(true, 0x0, b"");
+                    flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+                    let msg = error.to_string();
+                    mux.drain_all(|waiter| {
+                        let _ = waiter.send(Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            msg.clone(),
+                        )
+                        .into()));
+                    });
+                    return;
                 }
-                if !query_sent {
-                    let remaining = &framed_query[written..];
-                    match quic.stream_send(0, remaining, true) {
-                        Ok(n) => {
-                            written += n;
-                            if written == framed_query.len() {
-                                query_sent = true;
-                            }
+                cert_verified = true;
+            }
+
+            while mux.can_assign_stream() {
+                let stream_id = mux.peek_stream_id();
+                let remaining = &mux.queued[0].framed_query;
+                match quic.stream_send(stream_id, remaining, true) {
+                    Ok(n) => {
+                        mux.activate_front(n);
+                        last_activity = Instant::now();
+                    }
+                    Err(quiche::Error::Done) => {
+                        mux.activate_front(0);
+                        last_activity = Instant::now();
+                    }
+                    Err(quiche::Error::StreamLimit) => {
+                        if mux.stream_limit_is_fatal() {
+                            let _ = quic.close(true, 0x0, b"");
+                            flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+                            mux.drain_all(|waiter| {
+                                let _ = waiter.send(Err(io::Error::new(
+                                    ErrorKind::ConnectionReset,
+                                    "DoQ stream limit exhausted",
+                                )
+                                .into()));
+                            });
+                            return;
                         }
-                        Err(quiche::Error::Done) => {}
-                        Err(error) => {
-                            return Err(io::Error::other(format!(
+                        break;
+                    }
+                    Err(error) => {
+                        if let Some(pending) = mux.pop_front_queued() {
+                            let _ = pending.waiter.send(Err(io::Error::other(format!(
                                 "DoQ stream send failed: {error}"
                             ))
-                            .into());
+                            .into()));
                         }
                     }
                 }
             }
 
-            if query_sent {
-                loop {
-                    match quic.stream_recv(0, &mut stream_chunk) {
-                        Ok((len, fin)) => {
-                            if resp_buf.len() + len > 2 + MAX_DNS_TCP_MESSAGE {
-                                return Err(io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "DoQ response exceeds 65535 bytes",
-                                )
-                                .into());
-                            }
-                            resp_buf.extend_from_slice(&stream_chunk[..len]);
-                            if resp_buf.len() >= 2 {
-                                let expected_len =
-                                    usize::from(u16::from_be_bytes([resp_buf[0], resp_buf[1]]));
-                                if expected_len < 12 {
-                                    return Err(io::Error::new(
-                                        ErrorKind::InvalidData,
-                                        "DoQ response shorter than 12-byte header",
-                                    )
-                                    .into());
-                                }
-                                if resp_buf.len() >= 2 + expected_len {
-                                    let _ = quic.close(true, 0x0, b"");
-                                    flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
-                                    return decode_dns_response(
-                                        &resp_buf[2..2 + expected_len],
-                                        0,
-                                        host,
-                                        qtype,
-                                    );
-                                }
-                            }
-                            if fin {
-                                return Err(io::Error::new(
-                                    ErrorKind::UnexpectedEof,
-                                    "truncated DoQ DNS response",
-                                )
-                                .into());
-                            }
-                        }
-                        Err(quiche::Error::Done) => break,
-                        Err(error) => {
-                            return Err(io::Error::other(format!(
-                                "DoQ stream recv failed: {error}"
-                            ))
-                            .into());
-                        }
+            let mut finished_streams = Vec::new();
+            for (&stream_id, state) in &mut mux.active {
+                if state.waiter.is_closed() {
+                    shutdown_doq_stream(&mut quic, stream_id);
+                    finished_streams.push(stream_id);
+                    continue;
+                }
+                if state.written < state.framed_query.len() {
+                    match quic.stream_send(stream_id, &state.framed_query[state.written..], true) {
+                        Ok(n) => state.written += n,
+                        Err(quiche::Error::Done) => {}
+                        Err(_) => finished_streams.push(stream_id),
                     }
                 }
             }
+            for stream_id in finished_streams {
+                if let Some(state) = mux.remove_active(stream_id) {
+                    let _ = state
+                        .waiter
+                        .send(Err(io::Error::other("DoQ stream write failed").into()));
+                }
+            }
 
-            flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+            let readable: Vec<u64> = quic.readable().collect();
+            for stream_id in readable {
+                let mut outcome: Option<Result<Vec<u8>, ExchangeError>> = None;
+                let mut orphan = false;
+                if mux.active.contains_key(&stream_id) {
+                    loop {
+                        match quic.stream_recv(stream_id, &mut stream_chunk) {
+                            Ok((len, fin)) => {
+                                match mux.push_stream_bytes(stream_id, &stream_chunk[..len], fin) {
+                                    Some(DoqRecvStep::Complete(raw)) => {
+                                        outcome = Some(Ok(raw));
+                                        break;
+                                    }
+                                    Some(DoqRecvStep::Error(err)) => {
+                                        if matches!(
+                                            err,
+                                            DoqFrameError::Oversized
+                                                | DoqFrameError::TooShort
+                                                | DoqFrameError::TrailingData
+                                        ) {
+                                            shutdown_doq_stream(&mut quic, stream_id);
+                                        }
+                                        outcome = Some(Err(frame_error_to_exchange(err)));
+                                        break;
+                                    }
+                                    Some(DoqRecvStep::NeedMore) => {}
+                                    None => break,
+                                }
+                            }
+                            Err(quiche::Error::Done) => break,
+                            Err(error) => {
+                                outcome = Some(Err(io::Error::other(format!(
+                                    "DoQ stream recv failed: {error}"
+                                ))
+                                .into()));
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    orphan = true;
+                }
+                if orphan {
+                    while let Ok((len, fin)) = quic.stream_recv(stream_id, &mut stream_chunk) {
+                        if len == 0 || fin {
+                            break;
+                        }
+                    }
+                } else if let Some(result) = outcome
+                    && let Some(state) = mux.remove_active(stream_id)
+                {
+                    last_activity = Instant::now();
+                    let _ = state.waiter.send(result);
+                }
+            }
+        }
 
-            if quic.is_closed() {
-                return Err(io::Error::new(
+        flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+
+        if quic.is_closed() {
+            mux.drain_all(|waiter| {
+                let _ = waiter.send(Err(io::Error::new(
                     ErrorKind::ConnectionAborted,
                     "DoQ connection closed before response completed",
                 )
-                .into());
-            }
+                .into()));
+            });
+            return;
+        }
 
-            let wait = quic.timeout().unwrap_or(Duration::from_millis(50));
-            tokio::select! {
-                recv = socket.recv(&mut in_buf) => {
-                    let len = recv?;
-                    let info = quiche::RecvInfo { from: self.address, to: local };
-                    match quic.recv(&mut in_buf[..len], info) {
-                        Ok(_) | Err(quiche::Error::Done) => {}
-                        Err(error) => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!("DoQ QUIC packet error: {error}"),
-                            )
-                            .into());
+        if mux.is_idle() && (mux.rx_closed || last_activity.elapsed() >= DOQ_IDLE_TIMEOUT) {
+            let _ = quic.close(true, 0x0, b"");
+            flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+            return;
+        }
+
+        let idle_remaining = if mux.is_idle() {
+            DOQ_IDLE_TIMEOUT.saturating_sub(last_activity.elapsed())
+        } else {
+            DOQ_IDLE_TIMEOUT
+        };
+        let mut wait = quic
+            .timeout()
+            .unwrap_or(Duration::from_millis(50))
+            .min(idle_remaining);
+        if !mux.queued.is_empty() {
+            // Periodically wake to reap cancelled queued callers during stalled handshakes.
+            wait = wait.min(Duration::from_millis(50));
+        }
+        tokio::select! {
+            recv = socket.recv(&mut in_buf) => {
+                match recv {
+                    Ok(len) => {
+                        let info = quiche::RecvInfo { from: peer, to: local };
+                        match quic.recv(&mut in_buf[..len], info) {
+                            Ok(_) | Err(quiche::Error::Done) => {}
+                            Err(error) => {
+                                let msg = format!("DoQ QUIC packet error: {error}");
+                                mux.drain_all(|waiter| {
+                                    let _ = waiter.send(Err(
+                                        io::Error::new(ErrorKind::ConnectionAborted, msg.clone())
+                                            .into(),
+                                    ));
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        mux.drain_all(|waiter| {
+                            let _ = waiter.send(Err(
+                                io::Error::new(ErrorKind::ConnectionReset, msg.clone()).into(),
+                            ));
+                        });
+                        return;
+                    }
+                }
+            }
+            incoming = rx.recv(), if mux.can_enqueue() => {
+                match incoming {
+                    Some(query) => {
+                        if !query.waiter.is_closed() {
+                            last_activity = Instant::now();
+                            let _ = mux.try_enqueue(query);
+                            #[cfg(test)]
+                            if let Some(stats) = stats.as_ref() {
+                                let len = mux.queued.len();
+                                stats.current_queued_len.store(len, Ordering::Relaxed);
+                                stats.max_queued_len.fetch_max(len, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    None => {
+                        mux.rx_closed = true;
+                        if mux.is_idle() {
+                            let _ = quic.close(true, 0x0, b"");
+                            flush_quiche_send(&mut quic, &socket, &mut out_buf).await;
+                            return;
                         }
                     }
                 }
-                () = tokio::time::sleep(wait) => {
-                    quic.on_timeout();
-                }
+            }
+            () = tokio::time::sleep(wait) => {
+                quic.on_timeout();
             }
         }
     }
@@ -1080,5 +1365,150 @@ mod tests {
                 "bad={bad:?}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doq_driver_reaps_cancelled_queries_during_handshake_and_recovers_from_full_queue() {
+        let make_pending = || {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            (
+                DoqPending {
+                    framed_query: vec![0_u8; 14],
+                    waiter: reply_tx,
+                },
+                reply_rx,
+            )
+        };
+
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = blackhole.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(peer).await.unwrap();
+        let local = client_socket.local_addr().unwrap();
+
+        let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        cfg.set_application_protos(&[b"doq"]).unwrap();
+        cfg.set_max_idle_timeout(30_000);
+        let scid = quiche::ConnectionId::from_ref(&[0x42_u8; 16]);
+        let quic = quiche::connect(Some("dns.example.test"), &scid, local, peer, &mut cfg).unwrap();
+
+        let (tx, rx) = mpsc::channel(MAX_DOQ_IN_FLIGHT);
+        let stats = std::sync::Arc::new(DoqDriverStats::default());
+        let driver = tokio::spawn(run_doq_connection_inner(
+            quic,
+            client_socket,
+            local,
+            peer,
+            None,
+            rx,
+            Some(std::sync::Arc::clone(&stats)),
+        ));
+
+        // Phase A: 8 waves x 16 live queries (128 > MAX_DOQ_IN_FLIGHT = 64) queued during
+        // the stalled handshake and then cancelled; every wave must be fully reaped.
+        for wave in 0..8usize {
+            let mut rxs = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let (pending, reply_rx) = make_pending();
+                tx.try_send(pending).unwrap();
+                rxs.push(reply_rx);
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while stats.current_queued_len.load(Ordering::Relaxed) != 16 {
+                assert!(
+                    Instant::now() < deadline,
+                    "wave={wave}: driver did not enqueue 16 live queries (queued={})",
+                    stats.current_queued_len.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(rxs);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while stats.current_queued_len.load(Ordering::Relaxed) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "wave={wave}: driver failed to reap cancelled queries (queued={}, dropped={}, max_cancelled={})",
+                    stats.current_queued_len.load(Ordering::Relaxed),
+                    stats.dropped_cancelled_total.load(Ordering::Relaxed),
+                    stats.max_cancelled_remaining.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(stats.dropped_cancelled_total.load(Ordering::Relaxed), 128);
+        assert!(stats.max_queued_len.load(Ordering::Relaxed) <= MAX_DOQ_IN_FLIGHT);
+        assert_eq!(stats.max_cancelled_remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.current_queued_len.load(Ordering::Relaxed), 0);
+
+        // Phase B: Fill all 64 queue slots and all 64 channel slots to prove backpressure.
+        let mut live_rxs = Vec::with_capacity(MAX_DOQ_IN_FLIGHT);
+        for _ in 0..MAX_DOQ_IN_FLIGHT {
+            let (pending, reply_rx) = make_pending();
+            tx.try_send(pending).unwrap();
+            live_rxs.push(reply_rx);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while stats.current_queued_len.load(Ordering::Relaxed) != MAX_DOQ_IN_FLIGHT {
+            assert!(
+                Instant::now() < deadline,
+                "driver did not fill queue to {MAX_DOQ_IN_FLIGHT} (queued={})",
+                stats.current_queued_len.load(Ordering::Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut buffered_rxs = Vec::with_capacity(MAX_DOQ_IN_FLIGHT);
+        for _ in 0..MAX_DOQ_IN_FLIGHT {
+            let (pending, reply_rx) = make_pending();
+            tx.try_send(pending).unwrap();
+            buffered_rxs.push(reply_rx);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            stats.current_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT,
+            "driver must stop draining channel once internal queue reaches cap"
+        );
+        assert_eq!(
+            stats.max_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT
+        );
+        let (overflow_pending, _overflow_rx) = make_pending();
+        assert!(matches!(
+            tx.try_send(overflow_pending),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+
+        // Cancel 32 queued callers and verify the reap wakeup frees queue and channel capacity.
+        live_rxs.drain(..32);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while stats.dropped_cancelled_total.load(Ordering::Relaxed) < 128 + 32 || tx.capacity() == 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "driver did not recover after cancelling 32 queued callers (dropped={}, capacity={})",
+                stats.dropped_cancelled_total.load(Ordering::Relaxed),
+                tx.capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            stats.max_queued_len.load(Ordering::Relaxed),
+            MAX_DOQ_IN_FLIGHT
+        );
+        assert_eq!(stats.max_cancelled_remaining.load(Ordering::Relaxed), 0);
+        let (recovery_pending, recovery_rx) = make_pending();
+        assert!(tx.try_send(recovery_pending).is_ok());
+
+        drop(tx);
+        drop(live_rxs);
+        drop(buffered_rxs);
+        drop(recovery_rx);
+        let joined = tokio::time::timeout(Duration::from_secs(2), driver).await;
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "driver did not exit cleanly after shutdown: {joined:?}"
+        );
+        drop(blackhole);
     }
 }
