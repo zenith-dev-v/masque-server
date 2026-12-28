@@ -7,6 +7,39 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.2.2 - 2026-12-28
+
+### Changed
+
+- Batch HTTP/2 writes for TCP, UDP and IP tunnels. Partial TCP writes now
+  refresh the idle timer as data moves through a backpressured connection.
+- Improve QUIC send batching and Linux io_uring retries. HTTP/3 CONNECT-UDP
+  Bind now receives datagrams in bounded batches.
+- Reuse DNS-over-QUIC connections across concurrent queries, reclaim cancelled
+  requests during handshakes and require a complete response with a stream
+  FIN. DNS cache lookups now borrow keys to reduce allocations.
+- Update quiche to 0.30.2 and thiserror to 2.0.24. Replenish spare QUIC
+  connection IDs for repeated path migrations.
+
+### Performance and verification
+
+- In five paired Linux x86_64 loopback runs with 1,200-byte CONNECT-UDP
+  payloads over HTTP/2, application throughput rose from 1.495 to 1.839 Gbps
+  (+23%) compared with v0.2.1. HTTP/3 throughput was broadly unchanged.
+  Multi-connection tail latency was inconclusive. These tests did not measure
+  WAN performance or DNS latency.
+- Add seeded, deterministic simulations and expand formal checks for flow
+  control, batching, DNS and connection reuse.
+
+### Upgrade notes
+
+- Existing v0.2.1 configurations work unchanged. The optional
+  `quic.max_pacing_rate_mbps` setting caps the BBR2 pacer per connection
+  (1 to 1,000,000 Mbps). It is unset by default. Remove the setting before
+  rolling back to v0.2.1.
+- Rust callers using exhaustive `QuicSection` literals should add
+  `max_pacing_rate_mbps: None` to retain the default.
+
 ## 0.2.1 - 2026-12-25
 
 ### Changed
