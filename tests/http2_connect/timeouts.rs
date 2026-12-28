@@ -940,3 +940,100 @@ async fn expect_replacement_tcp_tunnel(
     .await
     .expect("reset did not release the tunnel slot after FIN");
 }
+
+#[tokio::test]
+async fn slow_unidirectional_tcp_upload_refreshes_idle_timeout_on_partial_writes() {
+    let files = TestFiles::new();
+    let mut cfg = http2_config(&files);
+    cfg.server.idle_timeout_secs = IDLE_SECS;
+    cfg.server.max_connections = 1;
+    cfg.server.max_connections_per_ip = 2;
+    cfg.server.max_tunnels_per_connection = 1;
+    // Allow a full MAX_WRITEV_CHUNKS (32) x 64 KiB = 2 MiB batch so draining one
+    // backpressured batch spans past IDLE_SECS on pre-fix code.
+    cfg.http2.initial_stream_window = 2 * 1024 * 1024;
+    let server = ObservedServer::bind(cfg).await;
+
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    let _ = socket.set_recv_buffer_size(16 * 1024);
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let target = socket.listen(1).unwrap();
+    let target_addr = target.local_addr().unwrap();
+
+    const CHUNK_LEN: usize = 64 * 1024;
+    const READ_LEN: usize = 8 * 1024;
+    const TOTAL_CHUNKS: usize = 128; // 8 MiB
+
+    let receiver = tokio::spawn(async move {
+        let (mut upstream, _) = tokio::time::timeout(IO_TIMEOUT, target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut received = Vec::with_capacity(CHUNK_LEN * TOTAL_CHUNKS);
+        let mut buf = [0u8; READ_LEN];
+        loop {
+            let n = tokio::time::timeout(IO_TIMEOUT, upstream.read(&mut buf))
+                .await
+                .expect("slow TCP receiver timed out waiting for upload")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        received
+    });
+
+    let (mut client, driver) = connect_h2(server.addr).await;
+    let _driver = AbortOnDrop(driver);
+    let (response, mut upload) = client
+        .send_request(connect_request(target_addr), false)
+        .unwrap();
+    let response = tokio::time::timeout(IO_TIMEOUT, response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let started = tokio::time::Instant::now();
+    let mut expected = Vec::with_capacity(CHUNK_LEN * TOTAL_CHUNKS);
+    for idx in 0..TOTAL_CHUNKS {
+        let payload = Bytes::from(vec![
+            (idx as u8).wrapping_mul(17).wrapping_add(3);
+            CHUNK_LEN
+        ]);
+        expected.extend_from_slice(&payload);
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let want = payload.len() - offset;
+            upload.reserve_capacity(want);
+            let granted = tokio::time::timeout(
+                IO_TIMEOUT,
+                std::future::poll_fn(|cx| upload.poll_capacity(cx)),
+            )
+            .await
+            .expect("upload stalled waiting for H2 flow-control credit")
+            .expect("upload reset during slow partial writes")
+            .expect("H2 flow-control error during slow upload");
+            let send_len = granted.min(want);
+            let end_stream = idx + 1 == TOTAL_CHUNKS && offset + send_len == payload.len();
+            upload
+                .send_data(payload.slice(offset..offset + send_len), end_stream)
+                .unwrap();
+            offset += send_len;
+        }
+    }
+
+    let received = tokio::time::timeout(Duration::from_secs(30), receiver)
+        .await
+        .expect("receiver did not finish")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(IDLE_SECS * 2),
+        "expected slow upload to span at least 2x idle timeout ({elapsed:?})"
+    );
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}

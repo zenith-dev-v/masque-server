@@ -9,6 +9,7 @@
 
 mod auth;
 mod connection;
+mod flow_batch;
 mod ip;
 mod request;
 mod support;

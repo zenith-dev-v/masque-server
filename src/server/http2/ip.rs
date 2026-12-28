@@ -248,102 +248,139 @@ pub(super) async fn serve(
         let mut overflow_tun: Vec<Vec<u8>> = Vec::new();
         let mut ptb_encoded = BytesMut::new();
         let has_tun = context.shared.tun.is_some();
+        let mut flow_release = super::flow_batch::FlowReleaseAccumulator::new(RESPONSE_BATCH_SIZE);
         loop {
-            let Some(chunk) = body.data().await else {
-                if decoder.is_partial() {
-                    anyhow::bail!("request ended with a truncated CONNECT-IP capsule");
-                }
-                control_sender.take();
-                ptb_sender.take();
-                return Ok::<_, anyhow::Error>(());
-            };
-            let chunk = chunk?;
             let mut datagram_error: Option<anyhow::Error> = None;
             let mut control_error: Option<anyhow::Error> = None;
             let mut datagram_activity = false;
             let mut control_activity = false;
+            let mut saw_eof = false;
+            let mut saw_pending = false;
             overflow_tun.clear();
-            let decode_result = decoder.decode_with(
-                &chunk,
-                |payload| {
-                    let packet = match capsule_mode.decode_packet(payload) {
-                        Ok(Some(packet)) => packet,
-                        Ok(None) => return Ok(()),
-                        Err(error) => {
-                            datagram_error = Some(error);
-                            return Err(DecodeError::Malformed(String::new()));
-                        }
-                    };
-                    if !validate_client_ip_packet(
-                        packet, &addresses, &ip_policy, &scope, stream_id, "http2",
-                    ) {
-                        return Ok(());
-                    }
-                    if packet.len() > max_ip_packet {
-                        context.metrics.record_ip_tun_oversize(1);
-                        if let Ok(ptb) = crate::icmp::build_packet_too_big(
-                            packet,
-                            max_ip_packet,
-                            max_ip_packet,
-                            context.shared.tun_gateways,
-                        ) && egress_ptb_limiter.try_take(Instant::now())
-                        {
-                            ptb_encoded.clear();
-                            capsule_mode.encode_packet(&ptb, &mut ptb_encoded);
-                            if ptb_sender.as_ref().is_some_and(|sender| {
-                                sender.try_send(ptb_encoded.split().freeze()).is_ok()
-                            }) {
-                                context.metrics.record_icmp_ptb_to_client(1);
-                                datagram_activity = true;
+
+            let drain_result = std::future::poll_fn(|cx| {
+                let mut any_chunk = false;
+                let mut drained_bytes = 0usize;
+                while drained_bytes < RESPONSE_BATCH_SIZE
+                    && !tun_send.is_full()
+                    && overflow_tun.is_empty()
+                {
+                    match body.poll_data(cx) {
+                        std::task::Poll::Ready(Some(Ok(chunk))) => {
+                            any_chunk = true;
+                            drained_bytes += chunk.len();
+                            flow_release.record(chunk.len());
+                            let decode_result = decoder.decode_with(
+                                &chunk,
+                                |payload| {
+                                    let packet = match capsule_mode.decode_packet(payload) {
+                                        Ok(Some(packet)) => packet,
+                                        Ok(None) => return Ok(()),
+                                        Err(error) => {
+                                            datagram_error = Some(error);
+                                            return Err(DecodeError::Malformed(String::new()));
+                                        }
+                                    };
+                                    if !validate_client_ip_packet(
+                                        packet, &addresses, &ip_policy, &scope, stream_id, "http2",
+                                    ) {
+                                        return Ok(());
+                                    }
+                                    if packet.len() > max_ip_packet {
+                                        context.metrics.record_ip_tun_oversize(1);
+                                        if let Ok(ptb) = crate::icmp::build_packet_too_big(
+                                            packet,
+                                            max_ip_packet,
+                                            max_ip_packet,
+                                            context.shared.tun_gateways,
+                                        ) && egress_ptb_limiter.try_take(Instant::now())
+                                        {
+                                            ptb_encoded.clear();
+                                            capsule_mode.encode_packet(&ptb, &mut ptb_encoded);
+                                            if ptb_sender.as_ref().is_some_and(|sender| {
+                                                sender
+                                                    .try_send(ptb_encoded.split().freeze())
+                                                    .is_ok()
+                                            }) {
+                                                context.metrics.record_icmp_ptb_to_client(1);
+                                                datagram_activity = true;
+                                            }
+                                        }
+                                        debug!(
+                                            stream_id,
+                                            packet_len = packet.len(),
+                                            max_ip_packet,
+                                            "dropping oversized HTTP/2 IP packet"
+                                        );
+                                        return Ok(());
+                                    }
+
+                                    datagram_activity = true;
+                                    if has_tun {
+                                        if !tun_send.is_full() {
+                                            tun_send.push(packet);
+                                        } else {
+                                            overflow_tun.push(packet.to_vec());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                                |frame| {
+                                    let CapsuleFrame::AddressRequest(requests) = frame else {
+                                        return Ok(());
+                                    };
+                                    let reply = address_requests.respond(&requests, &addresses)?;
+                                    let mut output = Vec::new();
+                                    encoder::encode(&reply, &mut output);
+                                    // Never block request consumption behind a peer that
+                                    // withholds response credit. Excess control output
+                                    // resets this stream instead of growing a retry queue.
+                                    if control_sender
+                                        .as_ref()
+                                        .unwrap()
+                                        .try_send(Bytes::from(output))
+                                        .is_err()
+                                    {
+                                        control_error =
+                                            Some(anyhow::anyhow!("CONNECT-IP control queue full"));
+                                        return Err(DecodeError::Malformed(String::new()));
+                                    }
+                                    control_activity = true;
+                                    Ok(())
+                                },
+                            );
+                            if let Some(error) = datagram_error.take().or(control_error.take()) {
+                                return std::task::Poll::Ready(Err(error));
+                            }
+                            if let Err(error) = decode_result {
+                                return std::task::Poll::Ready(Err(error.into()));
                             }
                         }
-                        debug!(
-                            stream_id,
-                            packet_len = packet.len(),
-                            max_ip_packet,
-                            "dropping oversized HTTP/2 IP packet"
-                        );
-                        return Ok(());
-                    }
-
-                    datagram_activity = true;
-                    if has_tun {
-                        if !tun_send.is_full() {
-                            tun_send.push(packet);
-                        } else {
-                            overflow_tun.push(packet.to_vec());
+                        std::task::Poll::Ready(Some(Err(error))) => {
+                            return std::task::Poll::Ready(Err(error.into()));
+                        }
+                        std::task::Poll::Ready(None) => {
+                            saw_eof = true;
+                            break;
+                        }
+                        std::task::Poll::Pending => {
+                            if any_chunk {
+                                saw_pending = true;
+                                break;
+                            }
+                            if let Some(grant) = flow_release.take_all()
+                                && let Err(error) = body.flow_control().release_capacity(grant)
+                            {
+                                return std::task::Poll::Ready(Err(error.into()));
+                            }
+                            return std::task::Poll::Pending;
                         }
                     }
-                    Ok(())
-                },
-                |frame| {
-                    let CapsuleFrame::AddressRequest(requests) = frame else {
-                        return Ok(());
-                    };
-                    let reply = address_requests.respond(&requests, &addresses)?;
-                    let mut output = Vec::new();
-                    encoder::encode(&reply, &mut output);
-                    // Never block request consumption behind a peer that
-                    // withholds response credit. Excess control output
-                    // resets this stream instead of growing a retry queue.
-                    if control_sender
-                        .as_ref()
-                        .unwrap()
-                        .try_send(Bytes::from(output))
-                        .is_err()
-                    {
-                        control_error = Some(anyhow::anyhow!("CONNECT-IP control queue full"));
-                        return Err(DecodeError::Malformed(String::new()));
-                    }
-                    control_activity = true;
-                    Ok(())
-                },
-            );
-            if let Some(error) = datagram_error.or(control_error) {
-                return Err(error);
-            }
-            decode_result?;
-            body.flow_control().release_capacity(chunk.len())?;
+                }
+                std::task::Poll::Ready(Ok(()))
+            })
+            .await;
+            drain_result?;
 
             if datagram_activity || control_activity {
                 activity.touch();
@@ -361,6 +398,17 @@ pub(super) async fn serve(
                 if !tun_send.is_empty() {
                     tun.send_batch(&mut tun_send).await?;
                 }
+            }
+            if let Some(grant) = flow_release.take_after_batch(saw_pending, saw_eof) {
+                body.flow_control().release_capacity(grant)?;
+            }
+            if saw_eof {
+                if decoder.is_partial() {
+                    anyhow::bail!("request ended with a truncated CONNECT-IP capsule");
+                }
+                control_sender.take();
+                ptb_sender.take();
+                return Ok::<_, anyhow::Error>(());
             }
         }
     };

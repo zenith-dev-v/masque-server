@@ -1187,7 +1187,8 @@
         "http2_udp_bind_control_overflow_resets_only_the_blocked_stream",
         "http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure",
         "http2_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
-        "http2_udp_bind_account_narrowing_quota_and_revocation"
+        "http2_udp_bind_account_narrowing_quota_and_revocation",
+        "dst_bound_datagram_batch_close_purge_64_seeds"
       ],
       "evidence": [
         "production_udp_bind_capsule_roundtrip_and_rejection",
@@ -1195,9 +1196,38 @@
         "production_udp_bind_header_and_uri_validation",
         "udp_bind_request_classification",
         "udp_bind_family_selection_invariants",
-        "udp_bind_context_table_invariants"
+        "udp_bind_context_table_invariants",
+        "h2_udp_bind_batch_close_purge_and_capacity"
       ],
-      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), HTTP/2 ASSIGN disposition at zero and positive control reply capacity, close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, stream-local reset on HTTP/2 control queue overflow with a zero response window, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
+      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), HTTP/2 ASSIGN disposition at zero and positive control reply capacity, close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), coalesced HTTP/2 batch close-purge and reservation reclamation (BoundDatagramBatchCursor via h2_udp_bind_batch_close_purge_and_capacity plus 64-seed DST), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, stream-local reset on HTTP/2 control queue overflow with a zero response window, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
+    },
+    {
+      "id": "http2.batch-io",
+      "source": "HTTP/2 buffered writes and batched flow-control release",
+      "strength": "project",
+      "role": "HTTP/2 relay",
+      "transport": [
+        "HTTP/2"
+      ],
+      "precondition": "An HTTP/2 TLS connection or CONNECT/CONNECT-IP stream performs buffered writes, partial inner flushes, compaction, or batched receive-window release.",
+      "outcome": "WriteBufferCore preserves byte-for-byte order and bounded capacity (pos <= len <= CAP) across compaction, pass-through, and explicit flush; FlowReleaseAccumulator conserves total released bytes exactly and always drains unreleased bytes to zero before Poll::Pending or EOF.",
+      "owner": "HTTP/2 relay",
+      "implementation": "src/net/buf_tcp/core.rs",
+      "tests": [
+        "coalesces_small_writes_and_flushes_on_capacity_and_explicit_flush",
+        "handles_partial_inner_writes_and_compaction_across_pending_flushes",
+        "zero_write_returns_write_zero_and_large_empty_buffer_passes_through",
+        "dst_buf_write_stream_64_seeds",
+        "dst_flow_release_accumulator_conservation_64_seeds",
+        "dst_partial_write_progress_refreshes_idle_deadline_64_seeds",
+        "standard_connect_bulk_batched_relay_and_target_connect_error",
+        "slow_unidirectional_tcp_upload_refreshes_idle_timeout_on_partial_writes"
+      ],
+      "evidence": [
+        "h2_buf_tcp_write_conservation",
+        "h2_flow_control_release_conservation"
+      ],
+      "scope": "Kani proves byte-for-byte conservation and buffer bounds on WriteBufferCore<4> (via FixedWriteBuf<4>) across symbolic write, partial-flush, compaction, flush-before, and pass-through phases, and exact byte conservation, zero pending residue, and non-zero partial-write activity refresh coupling on FlowReleaseAccumulator::on_partial_write. 64-seed SplitMix64 DSTs cover full 68 KiB write buffers, 64 KiB flow-release thresholds, and slow multi-chunk partial writes; live HTTP/2 integration tests cover 256 KiB batched write_vectored relay, target RST to CONNECT_ERROR, and backpressured slow unidirectional upload."
     }
   ],
   "concurrency": [

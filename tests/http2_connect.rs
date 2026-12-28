@@ -401,6 +401,98 @@ async fn standard_connect_relays_bytes_over_http2() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standard_connect_bulk_batched_relay_and_target_connect_error() {
+    let files = TestFiles::new();
+    let echo_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_target.local_addr().unwrap();
+    let expected: Vec<u8> = (0..(64 * 4096)).map(|i| (i % 251) as u8).collect();
+    let echo_len = expected.len();
+    let echo_task = tokio::spawn(async move {
+        let (mut stream, _) = echo_target.accept().await.unwrap();
+        let mut received = vec![0_u8; echo_len];
+        stream.read_exact(&mut received).await.unwrap();
+        stream.write_all(&received).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    let rst_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rst_addr = rst_target.local_addr().unwrap();
+    let rst_task = tokio::spawn(async move {
+        let (mut stream, _) = rst_target.accept().await.unwrap();
+        let mut buf = [0_u8; 16];
+        let _ = stream.read_exact(&mut buf).await;
+        socket2::SockRef::from(&stream)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(stream);
+    });
+
+    let (server_addr, server_task) = spawn_http2_server(&files).await;
+    let (mut client, driver) = connect_h2(server_addr).await;
+
+    // Subcase A: 256 KiB in 4 KiB chunks exercises batched write_vectored,
+    // 64 KiB release_capacity batching, max_frame_size(65_536), and BufWriteTcpStream.
+    let (response, mut request_body) = client
+        .send_request(connect_request(echo_addr), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (idx, chunk) in expected.chunks(4096).enumerate() {
+        let end = idx == 63;
+        request_body
+            .send_data(Bytes::copy_from_slice(chunk), end)
+            .unwrap();
+    }
+    let mut response_body = response.into_body();
+    let mut got = Vec::with_capacity(expected.len());
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), response_body.data())
+        .await
+        .unwrap()
+    {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        got.extend_from_slice(&chunk);
+        response_body.flow_control().release_capacity(len).unwrap();
+    }
+    assert_eq!(got, expected);
+    echo_task.await.unwrap();
+
+    // Subcase B: target TCP RST must still surface as HTTP/2 CONNECT_ERROR.
+    let (response, mut request_body) = client
+        .send_request(connect_request(rst_addr), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut response_body = response.into_body();
+    let observed_reason = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = request_body.send_data(Bytes::from_static(&[0x42; 16]), false);
+        loop {
+            tokio::select! {
+                chunk = response_body.data() => match chunk {
+                    Some(Err(err)) => return err.reason(),
+                    Some(Ok(data)) => {
+                        let _ = response_body.flow_control().release_capacity(data.len());
+                    }
+                    None => return None,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if let Err(err) = request_body.send_data(Bytes::from_static(&[0x42; 16]), false) {
+                        return err.reason();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed_reason, Some(h2::Reason::CONNECT_ERROR));
+    rst_task.await.unwrap();
+
+    server_task.abort();
+    driver.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn basic_auth_challenges_missing_credentials_and_accepts_valid_credentials() {
     let files = TestFiles::new();
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

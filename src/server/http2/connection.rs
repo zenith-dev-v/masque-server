@@ -41,9 +41,10 @@ pub(super) async fn serve(
     if let Err(error) = stream.set_nodelay(true) {
         debug!(%peer, %error, "failed to disable Nagle on HTTP/2 connection");
     }
+    let buffered = crate::net::buf_tcp::BufWriteTcpStream::new(stream);
     let tls = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        tokio_boring::accept(&context.acceptor, stream),
+        tokio_boring::accept(&context.acceptor, buffered),
     )
     .await
     {
@@ -89,6 +90,7 @@ pub(super) async fn serve(
         .initial_window_size(h2.initial_stream_window)
         .initial_connection_window_size(h2.initial_connection_window)
         .max_concurrent_streams(h2.max_concurrent_streams)
+        .max_frame_size(65_536)
         .max_header_list_size(h2.max_header_list_size)
         .max_send_buffer_size(h2.max_send_buffer_size)
         .data_frame_budget(h2.data_frame_budget);

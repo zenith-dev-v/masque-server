@@ -1,10 +1,12 @@
 //! TCP CONNECT relay over one HTTP/2 stream.
 
+use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::io::IoSlice;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf as _, BufMut, Bytes, BytesMut};
 use h2::Reason;
 use h2::server::SendResponse;
 use http::{Response, StatusCode};
@@ -117,14 +119,92 @@ pub(super) async fn serve(
     let (mut target_read, mut target_write) = stream.into_split();
 
     let client_to_target = async {
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk?;
-            target_write
-                .write_all(&chunk)
-                .await
-                .map_err(RelayError::Target)?;
-            body.flow_control().release_capacity(chunk.len())?;
-            activity.touch();
+        const MAX_WRITEV_CHUNKS: usize = 32;
+        const RELEASE_BATCH_BYTES: usize = 64 * 1024;
+        let mut pending: VecDeque<Bytes> = VecDeque::with_capacity(MAX_WRITEV_CHUNKS);
+        let mut body_eof = false;
+        let mut flow_release = super::flow_batch::FlowReleaseAccumulator::new(RELEASE_BATCH_BYTES);
+
+        loop {
+            while !body_eof && pending.len() < MAX_WRITEV_CHUNKS {
+                enum PollChunk {
+                    Chunk(Bytes),
+                    Eof,
+                    Empty,
+                }
+                let next = poll_fn(|cx| match body.poll_data(cx) {
+                    std::task::Poll::Ready(Some(Ok(chunk))) => {
+                        std::task::Poll::Ready(Ok(PollChunk::Chunk(chunk)))
+                    }
+                    std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(PollChunk::Eof)),
+                    std::task::Poll::Pending => {
+                        if pending.is_empty() {
+                            if let Some(grant) = flow_release.take_all()
+                                && let Err(err) = body.flow_control().release_capacity(grant)
+                            {
+                                return std::task::Poll::Ready(Err(err));
+                            }
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(Ok(PollChunk::Empty))
+                        }
+                    }
+                })
+                .await?;
+                match next {
+                    PollChunk::Chunk(chunk) => {
+                        if !chunk.is_empty() {
+                            pending.push_back(chunk);
+                        }
+                    }
+                    PollChunk::Eof => body_eof = true,
+                    PollChunk::Empty => break,
+                }
+            }
+
+            if pending.is_empty() {
+                if body_eof {
+                    break;
+                }
+                continue;
+            }
+
+            while !pending.is_empty() {
+                let mut iov = [IoSlice::new(&[]); MAX_WRITEV_CHUNKS];
+                let mut count = 0usize;
+                for chunk in pending.iter().take(MAX_WRITEV_CHUNKS) {
+                    iov[count] = IoSlice::new(chunk);
+                    count += 1;
+                }
+                let written = target_write
+                    .write_vectored(&iov[..count])
+                    .await
+                    .map_err(RelayError::Target)?;
+                if written == 0 {
+                    return Err(RelayError::Target(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    )));
+                }
+                if let Some(grant) = flow_release.on_partial_write(written, || activity.touch()) {
+                    body.flow_control().release_capacity(grant)?;
+                }
+                let mut consumed = written;
+                while consumed > 0 {
+                    let front = pending.front_mut().expect("written bounded by queued");
+                    if consumed >= front.len() {
+                        consumed -= front.len();
+                        pending.pop_front();
+                    } else {
+                        front.advance(consumed);
+                        consumed = 0;
+                    }
+                }
+            }
+        }
+        if let Some(grant) = flow_release.take_all() {
+            body.flow_control().release_capacity(grant)?;
         }
         target_write.shutdown().await.map_err(RelayError::Target)
     };
