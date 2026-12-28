@@ -636,4 +636,144 @@ mod tests {
         assert_eq!(decoded_split.len(), 1);
         assert_eq!(decoded_split[0].as_slice(&tail_chunks), b"split-datagram");
     }
+
+    #[test]
+    fn dst_http2_udp_multi_chunk_staging_and_flow_release_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let payload_lens = [0usize, 1, 13, 64, 512, 1200];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x51a9_e1d0_c4b7_22f3);
+            let capsule_count = 40 + (rng.next_u64() as usize % 41);
+            let mut wire = Vec::new();
+            let mut expected: Vec<Vec<u8>> = Vec::new();
+
+            for idx in 0..capsule_count {
+                let kind = rng.next_u64() % 10;
+                if kind < 7 {
+                    let len = payload_lens[rng.next_u64() as usize % payload_lens.len()];
+                    let mut payload = vec![0u8; len];
+                    for (pos, byte) in payload.iter_mut().enumerate() {
+                        *byte = ((seed as usize + idx + pos) & 0xff) as u8;
+                    }
+                    encoder::encode_datagram_context_zero(&payload, &mut wire);
+                    expected.push(payload);
+                } else if kind < 9 {
+                    // Non-zero Context ID DATAGRAM capsule: ignored by context-0 relay.
+                    let mut value = Vec::new();
+                    varint::encode_to_vec(2, &mut value).unwrap();
+                    value.extend_from_slice(&[0xa5; 5]);
+                    varint::encode_to_vec(0x00, &mut wire).unwrap();
+                    varint::encode_to_vec(value.len() as u64, &mut wire).unwrap();
+                    wire.extend_from_slice(&value);
+                } else {
+                    // Unknown capsule type: skipped incrementally across chunk boundaries.
+                    let skip_len = 1 + (rng.next_u64() as usize % 29);
+                    varint::encode_to_vec(0x21, &mut wire).unwrap();
+                    varint::encode_to_vec(skip_len as u64, &mut wire).unwrap();
+                    wire.extend(std::iter::repeat_n(0x3c, skip_len));
+                }
+            }
+
+            // Slice into random 1..=37 byte chunks so capsules frequently split across chunks.
+            let mut input_chunks = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < wire.len() {
+                let take = (1 + (rng.next_u64() as usize % 37)).min(wire.len() - cursor);
+                input_chunks.push(Bytes::copy_from_slice(&wire[cursor..cursor + take]));
+                cursor += take;
+            }
+
+            let mut decoder = DatagramCapsules::new(MAX_UDP_PAYLOAD + 8);
+            let mut stage: Vec<StagedDatagram> = Vec::with_capacity(target_udp::TARGET_BATCH_SIZE);
+            let mut chunks: Vec<Bytes> = Vec::new();
+            let mut actual: Vec<Vec<u8>> = Vec::new();
+            let mut unreleased_capacity = 0usize;
+            let mut total_released = 0usize;
+            let mut next_chunk = 0usize;
+
+            loop {
+                let mut saw_pending = false;
+                let mut saw_eof = false;
+                let mut any_chunk = false;
+
+                while stage.len() < target_udp::TARGET_BATCH_SIZE
+                    && unreleased_capacity < MAX_ENCODED_BATCH_BYTES
+                {
+                    if next_chunk >= input_chunks.len() {
+                        saw_eof = true;
+                        break;
+                    }
+                    // Periodically simulate Poll::Pending after at least one chunk.
+                    if any_chunk && (rng.next_u64() & 7) == 0 {
+                        saw_pending = true;
+                        break;
+                    }
+
+                    let chunk = input_chunks[next_chunk].clone();
+                    next_chunk += 1;
+                    any_chunk = true;
+                    unreleased_capacity += chunk.len();
+                    let chunk_idx = chunks.len();
+                    decoder
+                        .decode_cow_with(&chunk, |_, payload| {
+                            let (context_id, context_len) = varint::decode(payload.as_ref())
+                                .expect("valid DATAGRAM context varint");
+                            if context_id != 0 {
+                                return Ok(());
+                            }
+                            let udp_len = payload.len() - context_len;
+                            stage.push(StagedDatagram::from_cow(
+                                chunk_idx,
+                                &chunk,
+                                payload,
+                                context_len,
+                                udp_len,
+                            ));
+                            Ok(())
+                        })
+                        .expect("decode_cow_with succeeds");
+                    chunks.push(chunk);
+                }
+
+                for staged in &stage {
+                    actual.push(staged.as_slice(&chunks).to_vec());
+                }
+                if !stage.is_empty() {
+                    recycle_stage(&mut stage);
+                }
+                assert!(stage.is_empty(), "seed={seed}");
+                assert!(
+                    stage.capacity() <= RETAINED_DATAGRAMS,
+                    "seed={seed}: stage capacity {} exceeded {RETAINED_DATAGRAMS}",
+                    stage.capacity()
+                );
+                chunks.clear();
+
+                if unreleased_capacity >= MAX_ENCODED_BATCH_BYTES || saw_pending || saw_eof {
+                    total_released += std::mem::take(&mut unreleased_capacity);
+                }
+                if saw_pending || saw_eof {
+                    assert_eq!(unreleased_capacity, 0, "seed={seed}");
+                }
+                if saw_eof {
+                    break;
+                }
+            }
+
+            assert_eq!(unreleased_capacity, 0, "seed={seed}");
+            assert_eq!(total_released, wire.len(), "seed={seed}");
+            assert_eq!(actual, expected, "seed={seed}");
+        }
+    }
 }
