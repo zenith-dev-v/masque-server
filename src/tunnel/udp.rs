@@ -928,6 +928,88 @@ mod tests {
         assert!(second.push(&vec![0; 32 * 1024]));
     }
 
+    #[test]
+    fn dst_early_udp_budget_multi_stream_conservation_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let sizes = [0usize, 1, 64, 1200, 4096, 8192];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x6c4a_1e9d_5b0f_8237);
+            let budget = EarlyUdpBudget::default();
+            let mut slots: Vec<Option<EarlyUdpDatagrams>> = (0..16).map(|_| None).collect();
+            let mut oracle: Vec<Option<Vec<Vec<u8>>>> = (0..16).map(|_| None).collect();
+            let mut total_bytes = 0usize;
+
+            for step in 0usize..300 {
+                let idx = rng.next_u64() as usize % 16;
+                match rng.next_u64() % 5 {
+                    0 => {
+                        if slots[idx].is_none() {
+                            slots[idx] = Some(EarlyUdpDatagrams::new(budget.clone()));
+                            oracle[idx] = Some(Vec::new());
+                        }
+                    }
+                    1 | 2 => {
+                        if let (Some(slot), Some(exp)) = (&mut slots[idx], &mut oracle[idx]) {
+                            let size = sizes[rng.next_u64() as usize % sizes.len()];
+                            let payload: Vec<u8> = (0..size)
+                                .map(|i| ((seed as usize + step + i) & 0xff) as u8)
+                                .collect();
+                            let slot_bytes: usize = exp.iter().map(Vec::len).sum();
+                            let should_accept = exp.len() < MAX_EARLY_DATAGRAMS_PER_TUNNEL
+                                && slot_bytes + size <= MAX_EARLY_DATAGRAM_BYTES_PER_TUNNEL
+                                && total_bytes + size <= MAX_EARLY_DATAGRAM_BYTES_PER_CONNECTION;
+                            let accepted = slot.push(&payload);
+                            assert_eq!(accepted, should_accept, "seed={seed} step={step}");
+                            if accepted {
+                                exp.push(payload);
+                                total_bytes += size;
+                            }
+                            assert_eq!(slot.len(), exp.len());
+                            assert_eq!(slot.bytes(), exp.iter().map(Vec::len).sum::<usize>());
+                            assert!(slot.len() <= MAX_EARLY_DATAGRAMS_PER_TUNNEL);
+                            assert!(slot.bytes() <= MAX_EARLY_DATAGRAM_BYTES_PER_TUNNEL);
+                        }
+                    }
+                    3 => {
+                        if let (Some(slot), Some(exp)) = (slots[idx].take(), oracle[idx].take()) {
+                            let drained_bytes: usize = exp.iter().map(Vec::len).sum();
+                            let actual = slot.into_payloads();
+                            assert_eq!(actual, exp, "seed={seed} step={step}");
+                            total_bytes -= drained_bytes;
+                        }
+                    }
+                    _ => {
+                        if let (Some(slot), Some(exp)) = (slots[idx].take(), oracle[idx].take()) {
+                            let dropped_bytes: usize = exp.iter().map(Vec::len).sum();
+                            drop(slot);
+                            total_bytes -= dropped_bytes;
+                        }
+                    }
+                }
+                assert_eq!(
+                    budget.bytes.load(Ordering::Relaxed),
+                    total_bytes,
+                    "seed={seed} step={step}"
+                );
+                assert!(total_bytes <= MAX_EARLY_DATAGRAM_BYTES_PER_CONNECTION);
+            }
+
+            slots.clear();
+            assert_eq!(budget.bytes.load(Ordering::Relaxed), 0, "seed={seed}");
+        }
+    }
+
     #[tokio::test]
     async fn immediate_nonblocking_send_reaches_target() {
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();

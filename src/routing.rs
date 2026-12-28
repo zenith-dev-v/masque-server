@@ -553,4 +553,149 @@ mod tests {
             Some(&owner(10, 4))
         );
     }
+
+    #[test]
+    fn dst_shared_routing_table_multi_snapshot_delta_and_overflow_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let addrs: Vec<IpAddr> = (0u8..24)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 220, 0, i + 1)))
+            .collect();
+        let owners: Vec<TunnelOwner> = (0u64..8).map(|i| owner(i + 1, i * 4)).collect();
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x5c31_77a2_9e40_1b8d);
+            let shared = SharedRoutingTable::new();
+            let mut snaps = [
+                RoutingSnapshot::default(),
+                RoutingSnapshot::default(),
+                RoutingSnapshot::default(),
+                RoutingSnapshot::default(),
+            ];
+            let mut oracle: std::collections::BTreeMap<IpAddr, TunnelOwner> =
+                std::collections::BTreeMap::new();
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let metrics = crate::metrics::Metrics::new(false)
+                .register_listener(
+                    "127.0.0.1:443".parse().unwrap(),
+                    "http2",
+                    "none",
+                    1,
+                    false,
+                    false,
+                )
+                .remove(0);
+
+            for step in 0usize..400 {
+                match rng.next_u64() % 10 {
+                    0..=4 => {
+                        let ip = addrs[rng.next_u64() as usize % addrs.len()];
+                        let own = owners[rng.next_u64() as usize % owners.len()];
+                        let target = if (rng.next_u64() & 1) == 1 {
+                            RouteTarget::Http3 {
+                                owner: own,
+                                shard: 0,
+                            }
+                        } else {
+                            RouteTarget::Http2 {
+                                owner: own,
+                                route: Arc::new(Http2TunRoute {
+                                    sender: tx.clone(),
+                                    metrics: Arc::clone(&metrics),
+                                }),
+                            }
+                        };
+                        shared.insert_targets(&[ip], &target);
+                        oracle.insert(ip, own);
+                    }
+                    5 | 6 => {
+                        let ip = addrs[rng.next_u64() as usize % addrs.len()];
+                        let own = owners[rng.next_u64() as usize % owners.len()];
+                        shared.remove_owned(&[ip], &own);
+                        if oracle.get(&ip) == Some(&own) {
+                            oracle.remove(&ip);
+                        }
+                    }
+                    7 | 8 => {
+                        let mut batch = Vec::new();
+                        for _ in 0..3 {
+                            let ip = addrs[rng.next_u64() as usize % addrs.len()];
+                            let own = owners[rng.next_u64() as usize % owners.len()];
+                            batch.push((ip, own));
+                        }
+                        shared.remove_owned_batch(
+                            batch
+                                .iter()
+                                .map(|(ip, own)| (std::slice::from_ref(ip), *own)),
+                        );
+                        for (ip, own) in batch {
+                            if oracle.get(&ip) == Some(&own) {
+                                oracle.remove(&ip);
+                            }
+                        }
+                    }
+                    _ if step == 200 => {
+                        // Burst past MAX_ROUTING_DELTAS to force lazy snapshot full-copy sync.
+                        let burst_ip = IpAddr::V4(Ipv4Addr::new(10, 221, 0, 1));
+                        let burst_owner = owner(999, 0);
+                        for n in 0..(MAX_ROUTING_DELTAS + 16) {
+                            let own = owner(1000 + n as u64, 4);
+                            shared.insert_targets(
+                                &[burst_ip],
+                                &RouteTarget::Http3 {
+                                    owner: own,
+                                    shard: 0,
+                                },
+                            );
+                            oracle.insert(burst_ip, own);
+                        }
+                        shared.remove_owned(&[burst_ip], &burst_owner);
+                    }
+                    _ => {}
+                }
+
+                // Refresh snapshots at different cadences (1, 8, 64, and end-only for snaps[3]).
+                let checks = [
+                    (0usize, true),
+                    (1, (step & 7) == 7),
+                    (2, (step & 63) == 63),
+                    (3, step == 399),
+                ];
+                for (idx, do_refresh) in checks {
+                    if !do_refresh {
+                        continue;
+                    }
+                    let table = snaps[idx].refresh(&shared);
+                    assert_eq!(
+                        table.len(),
+                        oracle.len(),
+                        "seed={seed} step={step} snap={idx}"
+                    );
+                    for (&ip, &own) in &oracle {
+                        assert_eq!(
+                            table.lookup(&ip),
+                            Some(&own),
+                            "seed={seed} step={step} snap={idx} ip={ip}"
+                        );
+                    }
+                    for ip in &addrs {
+                        assert_eq!(
+                            table.lookup(ip),
+                            oracle.get(ip),
+                            "seed={seed} step={step} snap={idx} ip={ip}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

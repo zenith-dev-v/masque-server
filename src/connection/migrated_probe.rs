@@ -601,3 +601,183 @@ pub(crate) fn purge_oversized_migrated_dgrams(quic: &mut ServerQuic, outer_udp_c
     let max_dgram = max_dgram_payload_for_outer_udp_cap(outer_udp_cap, quic.destination_id().len());
     quic.dgram_purge_outgoing(|dgram| dgram.len() > max_dgram);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    fn path(id: u16) -> PathTuple {
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4433);
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40_000 + id);
+        (local, peer)
+    }
+
+    #[test]
+    fn dst_migrated_path_probe_multi_migration_state_machine_64_seeds() {
+        let initial = path(0);
+        let paths = [
+            None,
+            Some(initial),
+            Some(path(1)),
+            Some(path(2)),
+            Some(path(3)),
+            Some(path(4)),
+        ];
+        let writables = [
+            None,
+            Some(0usize),
+            Some(1200),
+            Some(1280),
+            Some(1285),
+            Some(1350),
+            Some(1500),
+        ];
+        let probe_timeout = Duration::from_secs(5);
+        let origin = Instant::now();
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x9f2c_71d8_4e03_ab65);
+            let mut probe = MigratedPathProbe::default();
+            let mut prev_active: Option<PathTuple> = None;
+
+            for step in 0usize..150 {
+                // Randomize active path including returns to initial and switches across 4 migrated paths.
+                let active = paths[rng.next_u64() as usize % paths.len()];
+                let transitioned = probe.sync_active_path(Some(initial), active);
+                match active {
+                    None => {
+                        assert!(!transitioned, "seed={seed} step={step}");
+                        assert_eq!(
+                            probe.validation_for(active),
+                            MigratedValidationState::Unverified
+                        );
+                        assert_eq!(probe.next_deadline(probe_timeout), None);
+                    }
+                    Some(p) if p == initial => {
+                        assert!(!transitioned, "seed={seed} step={step}");
+                        assert_eq!(
+                            probe.validation_for(active),
+                            MigratedValidationState::Unverified
+                        );
+                        assert_eq!(probe.next_deadline(probe_timeout), None);
+                    }
+                    Some(p) => {
+                        if prev_active == Some(p) {
+                            assert!(!transitioned, "seed={seed} step={step}");
+                        } else {
+                            assert!(transitioned, "seed={seed} step={step}");
+                            assert_eq!(
+                                probe.validation_for(active),
+                                MigratedValidationState::Unverified
+                            );
+                        }
+                        // Repeated sync on the same migrated path never re-triggers transition.
+                        assert!(!probe.sync_active_path(Some(initial), active));
+                        // Inject terminal state on `p`, then verify queries for any OTHER path never see it.
+                        match rng.next_u64() % 3 {
+                            0 => {
+                                probe.state = State::Verified {
+                                    path: p,
+                                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                                    verified_outer_mtu: 1328,
+                                };
+                                assert_eq!(
+                                    probe.validation_for(Some(p)),
+                                    MigratedValidationState::Verified {
+                                        verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                                        verified_outer_mtu: 1328,
+                                    }
+                                );
+                                assert_eq!(
+                                    probe.validation_for(Some(path(99))),
+                                    MigratedValidationState::Unverified
+                                );
+                            }
+                            1 => {
+                                probe.state = State::Failed { path: p };
+                                assert_eq!(
+                                    probe.validation_for(Some(p)),
+                                    MigratedValidationState::Failed
+                                );
+                                assert_eq!(
+                                    probe.validation_for(Some(path(99))),
+                                    MigratedValidationState::Unverified
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                prev_active = active;
+
+                // Exercise probe builder invariants across valid/invalid stream IDs and writables.
+                let qsid_base = rng.next_u64() % 200_000;
+                let stream_id = if (rng.next_u64() % 8) == 1 {
+                    qsid_base * 4 + 1
+                } else {
+                    qsid_base * 4
+                };
+                let max_writable = writables[rng.next_u64() as usize % writables.len()];
+                let built = build_migrated_ipv6_mtu_probe(stream_id, max_writable);
+                if (stream_id & 3) != 0 {
+                    assert!(built.is_none(), "seed={seed} step={step}");
+                } else {
+                    let payload = built.expect("valid bidirectional stream id builds probe");
+                    let (qsid, qlen) = masque_wire::varint::decode(&payload).unwrap();
+                    let (ctx, clen) = masque_wire::varint::decode(&payload[qlen..]).unwrap();
+                    assert_eq!(qsid, stream_id / 4, "seed={seed} step={step}");
+                    assert_eq!(ctx, MIGRATED_PROBE_CONTEXT_ID, "seed={seed} step={step}");
+                    let header_len = qlen + clen;
+                    let inner_len = payload.len() - header_len;
+                    assert!(
+                        (IPV6_MIN_TUNNEL_MTU..=IPV6_MIN_TUNNEL_MTU + MIGRATED_PROBE_PN_MARGIN)
+                            .contains(&inner_len),
+                        "seed={seed} step={step}"
+                    );
+                    if let Some(writable) = max_writable
+                        && writable >= header_len + IPV6_MIN_TUNNEL_MTU
+                    {
+                        assert!(payload.len() <= writable, "seed={seed} step={step}");
+                    }
+                }
+
+                // Exercise advance_recheck_instant strict monotonicity and bounded expiry.
+                let mut now = origin;
+                let mut recheck = origin + Duration::from_micros(MIGRATED_PROBE_RECHECK_US);
+                let hard_deadline = origin + probe_timeout;
+                let mut iters = 0usize;
+                loop {
+                    let step_ms = 1 + (rng.next_u64() % 1_200);
+                    now += Duration::from_millis(step_ms);
+                    iters += 1;
+                    match advance_recheck_instant(origin, probe_timeout, recheck, now) {
+                        Some(next) => {
+                            assert!(
+                                now < next && next <= hard_deadline,
+                                "seed={seed} step={step}"
+                            );
+                            recheck = next;
+                        }
+                        None => {
+                            assert!(now >= hard_deadline, "seed={seed} step={step}");
+                            break;
+                        }
+                    }
+                    assert!(iters < 6_000, "seed={seed} step={step}: did not terminate");
+                }
+            }
+        }
+    }
+}

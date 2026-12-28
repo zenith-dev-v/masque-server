@@ -691,4 +691,188 @@ mod tests {
         }
         assert_eq!(pool.allocated_count(), 100);
     }
+
+    #[test]
+    fn dst_address_pool_leases_pins_and_sighup_reloads_64_seeds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let v4_gw = IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1));
+        let v6_gw = IpAddr::V6("fd00:1::1".parse().unwrap());
+        let v4_usable: Vec<IpAddr> = (2u8..=6)
+            .map(|o| IpAddr::V4(Ipv4Addr::new(10, 200, 0, o)))
+            .collect();
+        let v6_usable: Vec<IpAddr> = (2u16..=7)
+            .map(|o| IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, o)))
+            .collect();
+        let mut all_usable = v4_usable.clone();
+        all_usable.extend(v6_usable.iter().copied());
+        let owners: [&[u8]; 3] = [b"owner-a", b"owner-b", b"owner-c"];
+
+        for seed in 0u64..64 {
+            let mut rng = SplitMix64(seed ^ 0x2e61_8c4b_d930_75a1);
+            let mut pool = AddressPool::new("10.200.0.0/29", "fd00:1::/125").unwrap();
+            let mut live: std::collections::BTreeMap<IpAddr, (Option<&[u8]>, usize)> =
+                std::collections::BTreeMap::new();
+            let mut reserved: std::collections::BTreeMap<IpAddr, &[u8]> =
+                std::collections::BTreeMap::new();
+
+            for step in 0usize..350 {
+                match rng.next_u64() % 10 {
+                    0 | 1 => match pool.allocate_v4() {
+                        Ok(addr) => {
+                            let ip = IpAddr::V4(addr);
+                            assert_ne!(ip, v4_gw, "seed={seed} step={step}");
+                            assert!(!reserved.contains_key(&ip), "seed={seed} step={step}");
+                            assert!(
+                                live.insert(ip, (None, 1)).is_none(),
+                                "seed={seed} step={step}"
+                            );
+                        }
+                        Err(PoolError::Exhausted) => {
+                            assert!(
+                                v4_usable
+                                    .iter()
+                                    .all(|ip| live.contains_key(ip) || reserved.contains_key(ip)),
+                                "seed={seed} step={step}"
+                            );
+                        }
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    },
+                    2 | 3 => match pool.allocate_v6() {
+                        Ok(addr) => {
+                            let ip = IpAddr::V6(addr);
+                            assert_ne!(ip, v6_gw, "seed={seed} step={step}");
+                            assert!(!reserved.contains_key(&ip), "seed={seed} step={step}");
+                            assert!(
+                                live.insert(ip, (None, 1)).is_none(),
+                                "seed={seed} step={step}"
+                            );
+                        }
+                        Err(PoolError::Exhausted) => {
+                            assert!(
+                                v6_usable
+                                    .iter()
+                                    .all(|ip| live.contains_key(ip) || reserved.contains_key(ip)),
+                                "seed={seed} step={step}"
+                            );
+                        }
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    },
+                    4 | 5 => {
+                        let pick = rng.next_u64() % 14;
+                        let owner = owners[rng.next_u64() as usize % owners.len()];
+                        if pick == 11 {
+                            assert!(pool.claim(v4_gw, owner).is_err());
+                        } else if pick == 12 {
+                            assert!(pool.claim(v6_gw, owner).is_err());
+                        } else if pick == 13 {
+                            assert!(pool.claim("192.0.2.9".parse().unwrap(), owner).is_err());
+                        } else {
+                            let ip = all_usable[pick as usize % all_usable.len()];
+                            let res = pool.claim(ip, owner);
+                            let is_reserved_for_owner =
+                                reserved.get(&ip).is_some_and(|&r| r == owner);
+                            let allowed = is_reserved_for_owner
+                                && match live.get(&ip) {
+                                    None => true,
+                                    Some((cur_owner, _)) => *cur_owner == Some(owner),
+                                };
+                            assert_eq!(res.is_ok(), allowed, "seed={seed} step={step}");
+                            if res.is_ok() {
+                                live.entry(ip)
+                                    .and_modify(|(_, claims)| *claims += 1)
+                                    .or_insert((Some(owner), 1));
+                            }
+                        }
+                    }
+                    6 => {
+                        let ip = all_usable[rng.next_u64() as usize % all_usable.len()];
+                        let removed = pool.release(ip);
+                        let expected = match live.get_mut(&ip) {
+                            None => false,
+                            Some((_, claims)) => {
+                                if *claims > 1 {
+                                    *claims -= 1;
+                                } else {
+                                    live.remove(&ip);
+                                }
+                                true
+                            }
+                        };
+                        assert_eq!(removed, expected, "seed={seed} step={step}");
+                    }
+                    7 => {
+                        let mut batch = Vec::new();
+                        for _ in 0..3 {
+                            batch.push(all_usable[rng.next_u64() as usize % all_usable.len()]);
+                        }
+                        pool.release_all(&batch);
+                        for ip in batch {
+                            if let Some((_, claims)) = live.get_mut(&ip) {
+                                if *claims > 1 {
+                                    *claims -= 1;
+                                } else {
+                                    live.remove(&ip);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Simulate SIGHUP static reservation reload: replaces reserved map
+                        // without touching live leases.
+                        let mut next_res: std::collections::BTreeMap<IpAddr, &[u8]> =
+                            std::collections::BTreeMap::new();
+                        let count = rng.next_u64() as usize % 5;
+                        for _ in 0..count {
+                            let ip = all_usable[rng.next_u64() as usize % all_usable.len()];
+                            let owner = owners[rng.next_u64() as usize % owners.len()];
+                            next_res.insert(ip, owner);
+                        }
+                        let entries: Vec<(IpAddr, &[u8])> =
+                            next_res.iter().map(|(&ip, &o)| (ip, o)).collect();
+                        pool.set_static_reservations(entries).unwrap();
+                        reserved = next_res;
+                    }
+                }
+
+                assert_eq!(
+                    pool.allocated_count(),
+                    live.len(),
+                    "seed={seed} step={step}"
+                );
+                assert!(!pool.is_allocated(&v4_gw), "seed={seed} step={step}");
+                assert!(!pool.is_allocated(&v6_gw), "seed={seed} step={step}");
+                for ip in &all_usable {
+                    assert_eq!(
+                        pool.is_allocated(ip),
+                        live.contains_key(ip),
+                        "seed={seed} step={step} ip={ip}"
+                    );
+                }
+            }
+
+            let remaining: Vec<IpAddr> = live
+                .iter()
+                .flat_map(|(&ip, &(_, claims))| std::iter::repeat_n(ip, claims))
+                .collect();
+            pool.release_all(&remaining);
+            assert_eq!(pool.allocated_count(), 0, "seed={seed}");
+            pool.set_static_reservations(Vec::<(IpAddr, &[u8])>::new())
+                .unwrap();
+            let mut got_v4 = 0usize;
+            while pool.allocate_v4().is_ok() {
+                got_v4 += 1;
+            }
+            assert_eq!(got_v4, v4_usable.len(), "seed={seed}");
+        }
+    }
 }
