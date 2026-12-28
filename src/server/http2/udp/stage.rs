@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use bytes::Bytes;
+
 // Keep enough descriptors for a 16 KiB DATA frame of 64-byte UDP payloads.
 // A burst of very short capsules must not pin its high-water mark on idle streams.
 pub(super) const RETAINED_DATAGRAMS: usize = 256;
@@ -13,12 +15,20 @@ pub(super) fn recycle_stage(stage: &mut Vec<StagedDatagram>) {
 }
 
 pub(super) enum StagedDatagram {
-    Chunk { start: usize, end: usize },
-    Owned { data: Vec<u8>, offset: usize },
+    Chunk {
+        chunk_idx: usize,
+        start: usize,
+        end: usize,
+    },
+    Owned {
+        data: Vec<u8>,
+        offset: usize,
+    },
 }
 
 impl StagedDatagram {
     pub(super) fn from_cow(
+        chunk_idx: usize,
         chunk: &[u8],
         payload: Cow<'_, [u8]>,
         context_len: usize,
@@ -30,7 +40,11 @@ impl StagedDatagram {
                 let start = base + context_len;
                 let end = start + udp_len;
                 debug_assert!(end <= chunk.len());
-                Self::Chunk { start, end }
+                Self::Chunk {
+                    chunk_idx,
+                    start,
+                    end,
+                }
             }
             Cow::Owned(data) => Self::Owned {
                 data,
@@ -40,9 +54,13 @@ impl StagedDatagram {
     }
 
     #[inline]
-    pub(super) fn as_slice<'a>(&'a self, chunk: &'a [u8]) -> &'a [u8] {
+    pub(super) fn as_slice<'a>(&'a self, chunks: &'a [Bytes]) -> &'a [u8] {
         match self {
-            Self::Chunk { start, end } => &chunk[*start..*end],
+            Self::Chunk {
+                chunk_idx,
+                start,
+                end,
+            } => &chunks[*chunk_idx][*start..*end],
             Self::Owned { data, offset } => &data[*offset..],
         }
     }

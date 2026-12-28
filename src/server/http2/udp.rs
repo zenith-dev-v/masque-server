@@ -173,47 +173,100 @@ pub(super) async fn serve(
     let mut decoder = DatagramCapsules::new(max_payload + 8);
 
     let client_to_target = async {
+        let mut chunks: Vec<Bytes> = Vec::with_capacity(target_udp::TARGET_BATCH_SIZE);
         let mut stage = Vec::with_capacity(target_udp::TARGET_BATCH_SIZE);
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk?;
-            let chunk_len = chunk.len();
-            let mut oversized = false;
+        let mut unreleased_capacity = 0usize;
+        loop {
+            let mut saw_eof = false;
+            let mut saw_pending = false;
             let mut missing_context = false;
-            let decode_result = decoder.decode_cow_with(&chunk, |_, payload| {
-                let Ok((context_id, context_len)) = varint::decode(payload.as_ref()) else {
-                    missing_context = true;
-                    return Err(DecodeError::TooLarge { length: 0, max: 0 });
-                };
-                if context_id != 0 {
-                    return Ok(());
+            let mut oversized = false;
+            let drain_result = std::future::poll_fn(|cx| {
+                let mut any_chunk = false;
+                let mut drained_bytes = 0usize;
+                while stage.len() < target_udp::TARGET_BATCH_SIZE
+                    && drained_bytes < MAX_ENCODED_BATCH_BYTES
+                {
+                    match body.poll_data(cx) {
+                        std::task::Poll::Ready(Some(Ok(chunk))) => {
+                            any_chunk = true;
+                            let chunk_len = chunk.len();
+                            drained_bytes += chunk_len;
+                            unreleased_capacity += chunk_len;
+                            let chunk_idx = chunks.len();
+                            let decode_result = decoder.decode_cow_with(&chunk, |_, payload| {
+                                let Ok((context_id, context_len)) =
+                                    varint::decode(payload.as_ref())
+                                else {
+                                    missing_context = true;
+                                    return Err(DecodeError::TooLarge { length: 0, max: 0 });
+                                };
+                                if context_id != 0 {
+                                    return Ok(());
+                                }
+                                let udp_len = payload.len() - context_len;
+                                if udp_len > max_payload {
+                                    oversized = true;
+                                    return Err(DecodeError::TooLarge {
+                                        length: udp_len as u64,
+                                        max: max_payload,
+                                    });
+                                }
+                                stage.push(StagedDatagram::from_cow(
+                                    chunk_idx,
+                                    &chunk,
+                                    payload,
+                                    context_len,
+                                    udp_len,
+                                ));
+                                Ok(())
+                            });
+                            chunks.push(chunk);
+                            if missing_context {
+                                return std::task::Poll::Ready(Err(RelayError::Capsule(
+                                    anyhow::anyhow!("DATAGRAM capsule has no Context ID"),
+                                )));
+                            }
+                            if oversized {
+                                return std::task::Poll::Ready(Err(RelayError::Capsule(
+                                    anyhow::anyhow!(
+                                        "UDP payload exceeds configured HTTP/2 datagram limit"
+                                    ),
+                                )));
+                            }
+                            if let Err(error) = decode_result {
+                                return std::task::Poll::Ready(Err(RelayError::Capsule(
+                                    error.into(),
+                                )));
+                            }
+                        }
+                        std::task::Poll::Ready(Some(Err(error))) => {
+                            return std::task::Poll::Ready(Err(RelayError::Stream(error)));
+                        }
+                        std::task::Poll::Ready(None) => {
+                            saw_eof = true;
+                            break;
+                        }
+                        std::task::Poll::Pending => {
+                            if any_chunk {
+                                saw_pending = true;
+                                break;
+                            }
+                            if unreleased_capacity > 0
+                                && let Err(error) = body
+                                    .flow_control()
+                                    .release_capacity(std::mem::take(&mut unreleased_capacity))
+                            {
+                                return std::task::Poll::Ready(Err(RelayError::Stream(error)));
+                            }
+                            return std::task::Poll::Pending;
+                        }
+                    }
                 }
-                let udp_len = payload.len() - context_len;
-                if udp_len > max_payload {
-                    oversized = true;
-                    return Err(DecodeError::TooLarge {
-                        length: udp_len as u64,
-                        max: max_payload,
-                    });
-                }
-                stage.push(StagedDatagram::from_cow(
-                    &chunk,
-                    payload,
-                    context_len,
-                    udp_len,
-                ));
-                Ok(())
-            });
-            if missing_context {
-                return Err(RelayError::Capsule(anyhow::anyhow!(
-                    "DATAGRAM capsule has no Context ID"
-                )));
-            }
-            if oversized {
-                return Err(RelayError::Capsule(anyhow::anyhow!(
-                    "UDP payload exceeds configured HTTP/2 datagram limit"
-                )));
-            }
-            decode_result.map_err(|error| RelayError::Capsule(error.into()))?;
+                std::task::Poll::Ready(Ok(()))
+            })
+            .await;
+            drain_result?;
             let mut idx = 0;
             while idx < stage.len() {
                 #[cfg(target_os = "linux")]
@@ -223,7 +276,7 @@ pub(super) async fn serve(
                     let batch_len = batch_end - idx;
                     let mut batch = [b"".as_slice(); target_udp::TARGET_BATCH_SIZE];
                     for (dst, staged) in batch[..batch_len].iter_mut().zip(&stage[idx..batch_end]) {
-                        *dst = staged.as_slice(&chunk);
+                        *dst = staged.as_slice(&chunks);
                     }
                     match target_udp::send_mmsg(
                         send_socket.as_raw_fd(),
@@ -235,7 +288,7 @@ pub(super) async fn serve(
                             if sent < batch_len {
                                 send_target_datagram(
                                     &socket,
-                                    stage[idx].as_slice(&chunk),
+                                    stage[idx].as_slice(&chunks),
                                     &context.metrics,
                                 )
                                 .await?;
@@ -260,7 +313,7 @@ pub(super) async fn serve(
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             send_target_datagram(
                                 &socket,
-                                stage[idx].as_slice(&chunk),
+                                stage[idx].as_slice(&chunks),
                                 &context.metrics,
                             )
                             .await?;
@@ -272,7 +325,7 @@ pub(super) async fn serve(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    send_target_datagram(&socket, stage[idx].as_slice(&chunk), &context.metrics)
+                    send_target_datagram(&socket, stage[idx].as_slice(&chunks), &context.metrics)
                         .await?;
                     idx += 1;
                 }
@@ -281,14 +334,22 @@ pub(super) async fn serve(
                 activity.touch();
                 recycle_stage(&mut stage);
             }
-            body.flow_control().release_capacity(chunk_len)?;
+            chunks.clear();
+            if unreleased_capacity >= MAX_ENCODED_BATCH_BYTES || saw_pending || saw_eof {
+                let grant = std::mem::take(&mut unreleased_capacity);
+                if grant > 0 {
+                    body.flow_control().release_capacity(grant)?;
+                }
+            }
+            if saw_eof {
+                if decoder.is_partial() {
+                    return Err(RelayError::Capsule(anyhow::anyhow!(
+                        "request ended with a truncated capsule"
+                    )));
+                }
+                return Ok(());
+            }
         }
-        if decoder.is_partial() {
-            return Err(RelayError::Capsule(anyhow::anyhow!(
-                "request ended with a truncated capsule"
-            )));
-        }
-        Ok(())
     };
 
     let target_to_client = async {
@@ -494,15 +555,16 @@ mod tests {
             let mut frame = Vec::new();
             encoder::encode_datagram_context_zero(&payload, &mut frame);
             let count = 16_384 / frame.len();
-            let chunk = frame.repeat(count);
+            let chunk = Bytes::from(frame.repeat(count));
+            let chunks = [chunk.clone()];
             decoder
                 .decode_cow_with(&chunk, |_, value| {
-                    stage.push(StagedDatagram::from_cow(&chunk, value, 1, size));
+                    stage.push(StagedDatagram::from_cow(0, &chunk, value, 1, size));
                     Ok(())
                 })
                 .unwrap();
             assert_eq!(stage.len(), count);
-            assert!(stage.iter().all(|item| item.as_slice(&chunk) == payload));
+            assert!(stage.iter().all(|item| item.as_slice(&chunks) == payload));
             let capacity = stage.capacity();
             recycle_stage(&mut stage);
             assert!(stage.is_empty());
@@ -529,6 +591,7 @@ mod tests {
         let head = split_chunk.slice(..4);
         let tail = split_chunk.slice(4..);
 
+        let first_chunks = [first_chunk.clone()];
         let mut decoder = DatagramCapsules::new(MAX_UDP_PAYLOAD + 8);
         let mut decoded_first = Vec::new();
         decoder
@@ -537,6 +600,7 @@ mod tests {
                 assert_eq!(context_id, 0);
                 let udp_len = payload.len() - context_len;
                 decoded_first.push(StagedDatagram::from_cow(
+                    0,
                     &first_chunk,
                     payload,
                     context_len,
@@ -546,9 +610,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(decoded_first.len(), 2);
-        assert_eq!(decoded_first[0].as_slice(&first_chunk), b"hello");
-        assert_eq!(decoded_first[1].as_slice(&first_chunk), b"");
+        assert_eq!(decoded_first[0].as_slice(&first_chunks), b"hello");
+        assert_eq!(decoded_first[1].as_slice(&first_chunks), b"");
 
+        let tail_chunks = [tail.clone()];
         let mut decoded_split = Vec::new();
         decoder
             .decode_cow_with(&head, |_, _| unreachable!("head is incomplete"))
@@ -559,6 +624,7 @@ mod tests {
                 assert_eq!(context_id, 0);
                 let udp_len = payload.len() - context_len;
                 decoded_split.push(StagedDatagram::from_cow(
+                    0,
                     &tail,
                     payload,
                     context_len,
@@ -568,6 +634,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(decoded_split.len(), 1);
-        assert_eq!(decoded_split[0].as_slice(&tail), b"split-datagram");
+        assert_eq!(decoded_split[0].as_slice(&tail_chunks), b"split-datagram");
     }
 }

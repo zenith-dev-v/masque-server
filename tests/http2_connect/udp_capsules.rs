@@ -445,3 +445,69 @@ async fn udp_target_failure_sends_connect_error_and_leaves_connection_open() {
     driver.abort();
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_udp_upload_relays_burst_across_separate_h2_chunks() {
+    let files = TestFiles::new();
+    let (server_addr, server_task) = spawn_http2_config(http2_config(&files)).await;
+    let (mut client, driver) = connect_h2(server_addr).await;
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 2048];
+        for _ in 0..64 {
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            target.send_to(&buf[..len], from).await.unwrap();
+        }
+    });
+
+    let (response, mut upload) = client
+        .send_request(udp_request(target_addr), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut download = response.into_body();
+
+    let mut expected = Vec::with_capacity(64);
+    for idx in 0..64u8 {
+        let mut payload = vec![idx; 1100];
+        payload[0] = idx;
+        payload[1099] = idx.wrapping_mul(3);
+        let wire = datagram_capsule(&[0], &payload);
+        expected.push(payload);
+        upload.send_data(Bytes::from(wire), false).unwrap();
+    }
+
+    let mut decoder = CapsuleDecoder::new();
+    let mut received = Vec::with_capacity(64);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received.len() < 64 {
+            let chunk = download.data().await.unwrap().unwrap();
+            download
+                .flow_control()
+                .release_capacity(chunk.len())
+                .unwrap();
+            for frame in decoder.decode(&chunk).unwrap() {
+                let CapsuleFrame::Datagram(raw) = frame else {
+                    panic!("unexpected capsule: {frame:?}");
+                };
+                assert_eq!(raw[0], 0);
+                received.push(raw[1..].to_vec());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    upload.send_data(Bytes::new(), true).unwrap();
+    assert_eq!(received.len(), expected.len());
+    for payload in &expected {
+        assert!(received.contains(payload), "missing echoed datagram");
+    }
+    echo_task.await.unwrap();
+    driver.abort();
+    server_task.abort();
+}
