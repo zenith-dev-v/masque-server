@@ -686,20 +686,46 @@ fn tun_batch_consumed_once() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(6)]
 fn udp_stage_retention() {
     use udp_stage::*;
     let capacity: usize = kani::any();
     kani::assume((1..=8192).contains(&capacity));
     let mut stage = Vec::with_capacity(capacity);
-    stage.push(if kani::any() {
-        StagedDatagram::Chunk { start: 0, end: 1 }
+
+    let chunks: [[u8; 4]; 2] = [kani::any(), kani::any()];
+    let chunk_idx: usize = kani::any();
+    kani::assume(chunk_idx < chunks.len());
+    let base: usize = kani::any();
+    let context_len: usize = kani::any();
+    let udp_len: usize = kani::any();
+    kani::assume(base <= 4 && context_len <= 4 && udp_len <= 4);
+    kani::assume(base + context_len + udp_len <= 4);
+    let end = base + context_len + udp_len;
+    let payload_slice = &chunks[chunk_idx][base..end];
+    let expected = &chunks[chunk_idx][base + context_len..end];
+
+    let borrowed: bool = kani::any();
+    let staged = if borrowed {
+        StagedDatagram::from_cow(
+            chunk_idx,
+            &chunks[chunk_idx],
+            std::borrow::Cow::Borrowed(payload_slice),
+            context_len,
+            udp_len,
+        )
     } else {
-        StagedDatagram::Owned {
-            data: vec![0],
-            offset: 0,
-        }
-    });
+        StagedDatagram::from_cow(
+            chunk_idx,
+            &chunks[chunk_idx],
+            std::borrow::Cow::Owned(payload_slice.to_vec()),
+            context_len,
+            udp_len,
+        )
+    };
+    assert_eq!(staged.as_slice(&chunks), expected);
+    stage.push(staged);
+
     let before = stage.capacity();
     recycle_stage(&mut stage);
     assert!(stage.is_empty());
@@ -707,6 +733,27 @@ fn udp_stage_retention() {
     if before <= RETAINED_DATAGRAMS {
         assert_eq!(stage.capacity(), before);
     }
+
+    let chunk_cap: usize = kani::any();
+    kani::assume((1..=8192).contains(&chunk_cap));
+    let mut chunk_buf: Vec<u8> = Vec::with_capacity(chunk_cap);
+    chunk_buf.push(0);
+    let chunk_before = chunk_buf.capacity();
+    recycle_chunks(&mut chunk_buf);
+    assert!(chunk_buf.is_empty());
+    assert!(chunk_buf.capacity() <= RETAINED_CHUNKS);
+    if chunk_before <= RETAINED_CHUNKS {
+        assert_eq!(chunk_buf.capacity(), chunk_before);
+    }
+
+    let staged_n: usize = kani::any();
+    let chunks_n: usize = kani::any();
+    let bytes_n: usize = kani::any();
+    let can_more = can_drain_more(staged_n, chunks_n, bytes_n, 32, MAX_BATCH_CHUNKS, 64 * 1024);
+    assert_eq!(
+        can_more,
+        staged_n < 32 && chunks_n < MAX_BATCH_CHUNKS && bytes_n < 64 * 1024
+    );
 }
 
 #[allow(dead_code)]

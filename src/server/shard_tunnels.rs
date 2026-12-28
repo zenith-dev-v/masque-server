@@ -1485,9 +1485,12 @@ impl Shard {
                     let task_metrics = Arc::clone(metrics);
                     let policy = bound.policy.clone();
                     recv_tasks.push(tokio::spawn(async move {
+                        const INGRESS_SLAB_BYTES: usize = 64 * 1024;
+                        const MAX_BURST_PACKETS: usize = 32;
                         let mut buffer = vec![0u8; recv_limit + 1];
+                        let mut slab = bytes::BytesMut::with_capacity(INGRESS_SLAB_BYTES);
                         loop {
-                            let (len, raw_peer) = match recv_socket.recv_from(&mut buffer).await {
+                            let first = match recv_socket.recv_from(&mut buffer).await {
                                 Ok(received) => received,
                                 #[cfg(target_os = "linux")]
                                 Err(error)
@@ -1506,31 +1509,69 @@ impl Shard {
                                     return;
                                 }
                             };
-                            if len > recv_limit {
-                                task_metrics.record_udp_target_oversize(1);
-                                continue;
-                            }
-                            let peer =
-                                crate::tunnel::udp_bind::state::canonical_socket_addr(raw_peer);
-                            if !crate::tunnel::udp_bind::state::is_valid_unicast_udp_peer(peer)
-                                || !policy.is_allowed_socket(peer)
-                            {
-                                task_metrics.record_udp_bind_policy_drop(1);
-                                continue;
-                            }
-                            if tx
-                                .send(UdpResponse {
-                                    connection_index,
-                                    stream_id,
-                                    payload: Ok(UdpResponsePayload::Bound {
-                                        peer,
-                                        payload: bytes::Bytes::copy_from_slice(&buffer[..len]),
-                                    }),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            let mut current = Some(first);
+                            for _ in 0..MAX_BURST_PACKETS {
+                                let (len, raw_peer) = match current.take() {
+                                    Some(received) => received,
+                                    None => match recv_socket.try_recv_from(&mut buffer) {
+                                        Ok(received) => received,
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                        {
+                                            break;
+                                        }
+                                        #[cfg(target_os = "linux")]
+                                        Err(error)
+                                            if crate::net::target_udp::is_message_too_large(
+                                                &error,
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            report_udp_receive_error(
+                                                &tx,
+                                                connection_index,
+                                                stream_id,
+                                                error,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    },
+                                };
+                                if len > recv_limit {
+                                    task_metrics.record_udp_target_oversize(1);
+                                    continue;
+                                }
+                                let peer =
+                                    crate::tunnel::udp_bind::state::canonical_socket_addr(raw_peer);
+                                if !crate::tunnel::udp_bind::state::is_valid_unicast_udp_peer(peer)
+                                    || !policy.is_allowed_socket(peer)
+                                {
+                                    task_metrics.record_udp_bind_policy_drop(1);
+                                    continue;
+                                }
+                                let payload = if len <= INGRESS_SLAB_BYTES / 4 {
+                                    if slab.capacity() < len {
+                                        slab = bytes::BytesMut::with_capacity(INGRESS_SLAB_BYTES);
+                                    }
+                                    slab.extend_from_slice(&buffer[..len]);
+                                    slab.split().freeze()
+                                } else {
+                                    bytes::Bytes::copy_from_slice(&buffer[..len])
+                                };
+                                if tx
+                                    .send(UdpResponse {
+                                        connection_index,
+                                        stream_id,
+                                        payload: Ok(UdpResponsePayload::Bound { peer, payload }),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                     }));

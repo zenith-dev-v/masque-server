@@ -1517,3 +1517,96 @@ fn http3_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding() {
         assert_eq!(from, SocketAddr::from(([127, 0, 0, 2], proxy_addr.port())));
     }
 }
+
+#[test]
+fn http3_udp_bind_ingress_burst_drains_across_slab_and_preserves_order() {
+    let (_dir, _cert, _key, config) = bound_server_config(true, 4);
+    let server = spawn_server_with_observability(config);
+    let peer = UdpSocket::bind(ephemeral_addr()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    // Disable native HTTP/3 DATAGRAM so ingress uses ordered capsule fallback.
+    let mut client = Client::connect_with_transport(
+        server.addr(),
+        None,
+        None,
+        false,
+        "127.0.0.1".parse().unwrap(),
+        false,
+        262_144,
+    )
+    .unwrap();
+    client.handshake(REDIRECT_TIMEOUT).unwrap();
+    client.init_h3().unwrap();
+
+    let stream = send_udp_request(
+        &mut client,
+        "/.well-known/masque/udp/*/*/",
+        Some(b"?1"),
+        Some(b"?1"),
+        None,
+    )
+    .unwrap();
+    let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+    assert_eq!(header_values(&headers, b":status"), [b"200".as_slice()]);
+    let proxy_addr = parse_proxy_public_address(
+        std::str::from_utf8(header_values(&headers, b"proxy-public-address")[0]).unwrap(),
+    )
+    .unwrap()[0];
+
+    let mut assign = Vec::new();
+    encoder::encode(
+        &CapsuleFrame::CompressionAssign(CompressionAssign {
+            context_id: 2,
+            target: compression_target(peer_addr),
+        }),
+        &mut assign,
+    );
+    send_body_all(&mut client, stream, &assign, false);
+    assert_eq!(
+        client.capsules(stream, 1, REDIRECT_TIMEOUT),
+        [CapsuleFrame::CompressionAck(2)]
+    );
+
+    let recv_expected = |client: &mut Client, expected: &[Vec<u8>]| {
+        let frames = client.capsules(stream, expected.len(), REDIRECT_TIMEOUT);
+        assert_eq!(frames.len(), expected.len());
+        for (idx, (frame, want)) in frames.iter().zip(expected.iter()).enumerate() {
+            let CapsuleFrame::Datagram(raw) = frame else {
+                panic!("frame {idx}: expected Datagram capsule, got {frame:?}");
+            };
+            let (cid, clen) = masque::varint::decode(raw).unwrap();
+            assert_eq!(cid, 2, "frame {idx}");
+            assert_eq!(&raw[clen..], want.as_slice(), "frame {idx}");
+        }
+    };
+
+    // Phase 1: 48 x 200B single burst (9.6 KiB) exceeds MAX_BURST_PACKETS (32)
+    // while staying within the H3 per-stream datagram capsule cap (64 - 8 = 56)
+    // and default loopback socket receive buffers.
+    let mut phase1 = Vec::with_capacity(48);
+    for seq in 0u8..48 {
+        let mut pkt = vec![seq.wrapping_mul(3).wrapping_add(1); 200];
+        pkt[0] = 0x11;
+        pkt[1] = seq;
+        peer.send_to(&pkt, proxy_addr).unwrap();
+        phase1.push(pkt);
+    }
+    recv_expected(&mut client, &phase1);
+
+    // Phase 2: 4 waves x 16 x 1200B (76.8 KiB) rolls over INGRESS_SLAB_BYTES (64 KiB).
+    let mut seq = 0u8;
+    for _wave in 0..4 {
+        let mut expected_wave = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut pkt = vec![seq.wrapping_mul(5).wrapping_add(7); 1200];
+            pkt[0] = 0x22;
+            pkt[1] = seq;
+            peer.send_to(&pkt, proxy_addr).unwrap();
+            expected_wave.push(pkt);
+            seq = seq.wrapping_add(1);
+        }
+        recv_expected(&mut client, &expected_wave);
+    }
+}

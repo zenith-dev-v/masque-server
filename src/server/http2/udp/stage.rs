@@ -3,6 +3,10 @@ use std::borrow::Cow;
 // Keep enough descriptors for a 16 KiB DATA frame of 64-byte UDP payloads.
 // A burst of very short capsules must not pin its high-water mark on idle streams.
 pub(super) const RETAINED_DATAGRAMS: usize = 256;
+// Bound how many DATA chunks accumulate in one batch so streams carrying many
+// tiny frames or skipped unknown capsules cannot retain unbounded descriptors.
+pub(super) const MAX_BATCH_CHUNKS: usize = 64;
+pub(super) const RETAINED_CHUNKS: usize = 64;
 
 pub(super) fn recycle_stage(stage: &mut Vec<StagedDatagram>) {
     if stage.capacity() > RETAINED_DATAGRAMS {
@@ -12,13 +16,41 @@ pub(super) fn recycle_stage(stage: &mut Vec<StagedDatagram>) {
     }
 }
 
+pub(super) fn recycle_chunks<T>(chunks: &mut Vec<T>) {
+    if chunks.capacity() > RETAINED_CHUNKS {
+        *chunks = Vec::new();
+    } else {
+        chunks.clear();
+    }
+}
+
+#[inline]
+pub(super) const fn can_drain_more(
+    staged: usize,
+    chunks: usize,
+    drained_bytes: usize,
+    max_staged: usize,
+    max_chunks: usize,
+    max_bytes: usize,
+) -> bool {
+    staged < max_staged && chunks < max_chunks && drained_bytes < max_bytes
+}
+
 pub(super) enum StagedDatagram {
-    Chunk { start: usize, end: usize },
-    Owned { data: Vec<u8>, offset: usize },
+    Chunk {
+        chunk_idx: usize,
+        start: usize,
+        end: usize,
+    },
+    Owned {
+        data: Vec<u8>,
+        offset: usize,
+    },
 }
 
 impl StagedDatagram {
     pub(super) fn from_cow(
+        chunk_idx: usize,
         chunk: &[u8],
         payload: Cow<'_, [u8]>,
         context_len: usize,
@@ -30,7 +62,11 @@ impl StagedDatagram {
                 let start = base + context_len;
                 let end = start + udp_len;
                 debug_assert!(end <= chunk.len());
-                Self::Chunk { start, end }
+                Self::Chunk {
+                    chunk_idx,
+                    start,
+                    end,
+                }
             }
             Cow::Owned(data) => Self::Owned {
                 data,
@@ -40,9 +76,13 @@ impl StagedDatagram {
     }
 
     #[inline]
-    pub(super) fn as_slice<'a>(&'a self, chunk: &'a [u8]) -> &'a [u8] {
+    pub(super) fn as_slice<'a, B: AsRef<[u8]>>(&'a self, chunks: &'a [B]) -> &'a [u8] {
         match self {
-            Self::Chunk { start, end } => &chunk[*start..*end],
+            Self::Chunk {
+                chunk_idx,
+                start,
+                end,
+            } => &chunks[*chunk_idx].as_ref()[*start..*end],
             Self::Owned { data, offset } => &data[*offset..],
         }
     }
