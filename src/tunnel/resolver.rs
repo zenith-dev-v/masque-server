@@ -1843,6 +1843,227 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doq_handshake_drops_cancelled_queries_and_bounds_queue() {
+        let dir = ScratchDir::new("doq-handshake-cancel");
+        let (ca_path, _cert_path, _key_path) =
+            generate_ca_and_leaf(&dir.0, "dns.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Bind a silent UDP socket that never responds to QUIC Initial packets.
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let doq_dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 1,
+            use_hosts_file: false,
+            ca_cert_path: Some(ca_path),
+            upstreams: vec![format!("quic://{blackhole_addr}#dns.example.test")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&doq_dns).unwrap().connection();
+
+        // Cancel 70 queries (> MAX_DOQ_IN_FLIGHT = 64) during the stalled handshake.
+        for batch in 0..7 {
+            let mut tasks = Vec::with_capacity(10);
+            for i in 0..10 {
+                let r = resolver.clone();
+                let name = format!("cancel-{batch}-{i}.example.test");
+                tasks.push(tokio::spawn(async move { r.lookup(name, 443).await }));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            for task in tasks {
+                task.abort();
+            }
+        }
+        // A subsequent lookup must still fail cleanly with timeout instead of panicking or wedging.
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            resolver.lookup("after-cancel.example.test".into(), 443),
+        )
+        .await
+        .expect("lookup after cancelled handshake flood must not hang")
+        .unwrap_err();
+        assert!(
+            err.kind() == ErrorKind::TimedOut,
+            "expected timeout, got {err:?}"
+        );
+        drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn doq_rejects_multi_response_and_trailing_bytes_and_accepts_delayed_fin() {
+        use std::time::Instant;
+        let dir = ScratchDir::new("doq-boundaries");
+        let v4 = Ipv4Addr::new(198, 51, 100, 99);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99);
+        let (ca_path, cert_path, key_path) =
+            generate_ca_and_leaf(&dir.0, "dns.example.test", IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let doq_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let doq_addr = doq_socket.local_addr().unwrap();
+        let mut qcfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        qcfg.load_cert_chain_from_pem_file(cert_path.to_str().unwrap())
+            .unwrap();
+        qcfg.load_priv_key_from_pem_file(key_path.to_str().unwrap())
+            .unwrap();
+        qcfg.set_application_protos(&[b"doq"]).unwrap();
+        qcfg.set_initial_max_streams_bidi(16);
+        qcfg.set_initial_max_data(256 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_local(65_538);
+        qcfg.set_initial_max_stream_data_bidi_remote(65_538);
+
+        let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handshakes_srv = Arc::clone(&handshakes);
+        let doq_task = tokio::spawn(async move {
+            struct MockConn {
+                quic: quiche::Connection,
+                reqs: std::collections::HashMap<u64, Vec<u8>>,
+                replied: std::collections::HashSet<u64>,
+                delayed_fin: Option<(u64, Instant)>,
+            }
+            let mut conns: std::collections::HashMap<SocketAddr, MockConn> =
+                std::collections::HashMap::new();
+            let mut next_scid: u64 = 1;
+            let mut in_buf = [0_u8; 2048];
+            let mut out_buf = [0_u8; 1350];
+            let mut stream_buf = [0_u8; 4096];
+            loop {
+                tokio::select! {
+                    Ok((len, peer)) = doq_socket.recv_from(&mut in_buf) => {
+                        let entry = conns.entry(peer).or_insert_with(|| {
+                            handshakes_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _hdr = quiche::Header::from_slice(&mut in_buf[..len], 16).unwrap();
+                            let mut scid_bytes = [0_u8; 16];
+                            scid_bytes[..8].copy_from_slice(&next_scid.to_be_bytes());
+                            next_scid += 1;
+                            let scid = quiche::ConnectionId::from_ref(&scid_bytes);
+                            MockConn {
+                                quic: quiche::accept(&scid, None, doq_addr, peer, &mut qcfg).unwrap(),
+                                reqs: std::collections::HashMap::new(),
+                                replied: std::collections::HashSet::new(),
+                                delayed_fin: None,
+                            }
+                        });
+                        let _ = entry.quic.recv(&mut in_buf[..len], quiche::RecvInfo { from: peer, to: doq_addr });
+                        if entry.quic.is_established() {
+                            let readable: Vec<u64> = entry.quic.readable().collect();
+                            for sid in readable {
+                                if entry.replied.contains(&sid) {
+                                    continue;
+                                }
+                                let req = entry.reqs.entry(sid).or_default();
+                                while let Ok((n, _fin)) = entry.quic.stream_recv(sid, &mut stream_buf) {
+                                    req.extend_from_slice(&stream_buf[..n]);
+                                    if req.len() >= 2 {
+                                        let qlen = usize::from(u16::from_be_bytes([req[0], req[1]]));
+                                        if req.len() >= 2 + qlen {
+                                            let resp = mock_dns_answer(&req[2..2 + qlen], v4, v6, false);
+                                            let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
+                                            framed.extend_from_slice(&resp);
+                                            match sid {
+                                                0 => {
+                                                    // Two concatenated responses.
+                                                    let mut double = framed.clone();
+                                                    double.extend_from_slice(&framed);
+                                                    let _ = entry.quic.stream_send(sid, &double, true);
+                                                }
+                                                4 => {
+                                                    // Valid response plus 1 trailing byte.
+                                                    framed.push(0x99);
+                                                    let _ = entry.quic.stream_send(sid, &framed, true);
+                                                }
+                                                8 => {
+                                                    // Body first (fin=false), empty FIN delayed by 30ms.
+                                                    let _ = entry.quic.stream_send(sid, &framed, false);
+                                                    entry.delayed_fin = Some((sid, Instant::now() + Duration::from_millis(30)));
+                                                }
+                                                _ => {
+                                                    let _ = entry.quic.stream_send(sid, &framed, true);
+                                                }
+                                            }
+                                            entry.replied.insert(sid);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
+                            let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
+                        }
+                        if entry.quic.is_closed() {
+                            conns.remove(&peer);
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        let now = Instant::now();
+                        for entry in conns.values_mut() {
+                            if let Some((sid, at)) = entry.delayed_fin
+                                && now >= at
+                            {
+                                let _ = entry.quic.stream_send(sid, &[], true);
+                                entry.delayed_fin = None;
+                            }
+                            entry.quic.on_timeout();
+                            while let Ok((n, to_info)) = entry.quic.send(&mut out_buf) {
+                                let _ = doq_socket.send_to(&out_buf[..n], to_info.to).await;
+                            }
+                        }
+                        conns.retain(|_, entry| !entry.quic.is_closed());
+                    }
+                }
+            }
+        });
+
+        let doq_dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 3,
+            cache_max_entries: 0,
+            use_hosts_file: false,
+            ca_cert_path: Some(ca_path),
+            upstreams: vec![format!("quic://{doq_addr}#dns.example.test")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&doq_dns).unwrap().connection();
+        let expected = vec![SocketAddr::new(IpAddr::V4(v4), 443)];
+
+        assert!(
+            resolver
+                .lookup("multi.example.test".into(), 443)
+                .await
+                .is_err(),
+            "multi-response DoQ stream must be rejected"
+        );
+        assert!(
+            resolver
+                .lookup("trailing.example.test".into(), 443)
+                .await
+                .is_err(),
+            "DoQ response with trailing byte must be rejected"
+        );
+        assert_eq!(
+            resolver
+                .lookup("delayed-fin.example.test".into(), 443)
+                .await
+                .unwrap(),
+            expected,
+            "DoQ response with delayed empty FIN must succeed"
+        );
+        assert_eq!(
+            resolver
+                .lookup("healthy.example.test".into(), 443)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            handshakes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "stream-level framing errors must not tear down the multiplexed DoQ connection"
+        );
+        doq_task.abort();
+    }
+
+    #[tokio::test]
     async fn tcp_truncated_response_fails_over_to_backup_upstream() {
         let v4 = Ipv4Addr::new(198, 51, 100, 77);
         let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77);

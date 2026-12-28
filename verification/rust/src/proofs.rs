@@ -3115,6 +3115,10 @@ fn dns_cache_lru_matches_reference_oracle() {
     table.check_invariants();
 }
 
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/resolver/doq_state.rs"]
+mod doq_state;
+
 #[kani::proof]
 fn dns_cache_fast_path_and_dual_stack_consistency() {
     use dns_cache_core::{
@@ -3220,5 +3224,88 @@ fn dns_cache_fast_path_and_dual_stack_consistency() {
                 }
             }
         }
+    }
+
+    // DoQ queue-capacity bound invariant (pre-handshake cancellation & backpressure).
+    let max_queued: usize = kani::any();
+    kani::assume((1..=64).contains(&max_queued));
+    let mut bounds = doq_state::DoqQueueBounds {
+        queued: kani::any(),
+        active: kani::any(),
+        max_in_flight: max_queued,
+        max_queued,
+        rx_closed: kani::any(),
+    };
+    kani::assume(bounds.queued <= max_queued && bounds.active <= max_queued);
+    for _ in 0..3 {
+        let op: u8 = kani::any();
+        match op % 4 {
+            0 => {
+                let was_allowed = !bounds.rx_closed && bounds.queued < bounds.max_queued;
+                assert!(bounds.can_enqueue() == was_allowed);
+                assert!(bounds.try_enqueue() == was_allowed);
+            }
+            1 => {
+                let dropped: usize = kani::any();
+                kani::assume(dropped <= bounds.queued);
+                bounds.drop_cancelled(dropped);
+            }
+            2 => {
+                let _ = bounds.activate_one();
+            }
+            _ => {
+                bounds.rx_closed = true;
+            }
+        }
+        assert!(bounds.queued <= bounds.max_queued);
+        assert!(bounds.active <= bounds.max_in_flight);
+    }
+
+    // DoQ RFC 9250 §4.3.3 single-response boundary & FIN invariant.
+    let buf_len: usize = kani::any();
+    let declared_len: Option<u16> = kani::any();
+    let fin: bool = kani::any();
+    let frame_dec = doq_state::doq_classify_frame(buf_len, declared_len, fin);
+    if buf_len > 2 + doq_state::MAX_DNS_FRAMED_PAYLOAD {
+        assert!(matches!(
+            frame_dec,
+            doq_state::DoqFrameDecision::Error(doq_state::DoqFrameError::Oversized)
+        ));
+    } else if let Some(declared) = declared_len {
+        let expected = declared as usize;
+        if expected < doq_state::MIN_DNS_MESSAGE_BYTES {
+            assert!(matches!(
+                frame_dec,
+                doq_state::DoqFrameDecision::Error(doq_state::DoqFrameError::TooShort)
+            ));
+        } else {
+            let frame_len = 2 + expected;
+            if buf_len > frame_len {
+                assert!(matches!(
+                    frame_dec,
+                    doq_state::DoqFrameDecision::Error(doq_state::DoqFrameError::TrailingData)
+                ));
+            } else if buf_len == frame_len {
+                if fin {
+                    assert!(frame_dec == doq_state::DoqFrameDecision::Complete(expected));
+                } else {
+                    assert!(frame_dec == doq_state::DoqFrameDecision::NeedMore);
+                }
+            } else if fin {
+                assert!(matches!(
+                    frame_dec,
+                    doq_state::DoqFrameDecision::Error(doq_state::DoqFrameError::Truncated)
+                ));
+            } else {
+                assert!(frame_dec == doq_state::DoqFrameDecision::NeedMore);
+            }
+        }
+    } else if fin {
+        assert!(matches!(
+            frame_dec,
+            doq_state::DoqFrameDecision::Error(doq_state::DoqFrameError::Truncated)
+        ));
+    } else {
+        assert!(frame_dec == doq_state::DoqFrameDecision::NeedMore);
     }
 }

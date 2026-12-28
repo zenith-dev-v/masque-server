@@ -957,6 +957,11 @@ fn frame_error_to_exchange(err: DoqFrameError) -> ExchangeError {
         DoqFrameError::Truncated => {
             io::Error::new(ErrorKind::UnexpectedEof, "truncated DoQ DNS response").into()
         }
+        DoqFrameError::TrailingData => io::Error::new(
+            ErrorKind::InvalidData,
+            "DoQ response contained trailing data",
+        )
+        .into(),
     }
 }
 
@@ -976,6 +981,8 @@ async fn run_doq_connection(
     let mut last_activity = Instant::now();
 
     loop {
+        // Reap cancelled queued callers even while the QUIC handshake is still pending.
+        mux.drop_cancelled_queued(|waiter| waiter.is_closed());
         if quic.is_established() {
             if !cert_verified {
                 if let Some(ip) = expected_ip
@@ -996,7 +1003,6 @@ async fn run_doq_connection(
                 cert_verified = true;
             }
 
-            mux.drop_cancelled_queued(|waiter| waiter.is_closed());
             while mux.can_assign_stream() {
                 let stream_id = mux.peek_stream_id();
                 let remaining = &mux.queued[0].framed_query;
@@ -1074,7 +1080,9 @@ async fn run_doq_connection(
                                     Some(DoqRecvStep::Error(err)) => {
                                         if matches!(
                                             err,
-                                            DoqFrameError::Oversized | DoqFrameError::TooShort
+                                            DoqFrameError::Oversized
+                                                | DoqFrameError::TooShort
+                                                | DoqFrameError::TrailingData
                                         ) {
                                             shutdown_doq_stream(&mut quic, stream_id);
                                         }
@@ -1137,10 +1145,14 @@ async fn run_doq_connection(
         } else {
             DOQ_IDLE_TIMEOUT
         };
-        let wait = quic
+        let mut wait = quic
             .timeout()
             .unwrap_or(Duration::from_millis(50))
             .min(idle_remaining);
+        if !mux.can_enqueue() && !mux.rx_closed {
+            // Periodically wake to reap cancelled queued callers during stalled handshakes.
+            wait = wait.min(Duration::from_millis(50));
+        }
         tokio::select! {
             recv = socket.recv(&mut in_buf) => {
                 match recv {
@@ -1171,11 +1183,13 @@ async fn run_doq_connection(
                     }
                 }
             }
-            incoming = rx.recv(), if !mux.rx_closed => {
+            incoming = rx.recv(), if mux.can_enqueue() => {
                 match incoming {
                     Some(query) => {
-                        last_activity = Instant::now();
-                        mux.enqueue(query);
+                        if !query.waiter.is_closed() {
+                            last_activity = Instant::now();
+                            let _ = mux.try_enqueue(query);
+                        }
                     }
                     None => {
                         mux.rx_closed = true;
