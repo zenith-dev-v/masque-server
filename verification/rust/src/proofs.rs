@@ -638,7 +638,11 @@ fn udp_stage_retention() {
     kani::assume((1..=8192).contains(&capacity));
     let mut stage = Vec::with_capacity(capacity);
     stage.push(if kani::any() {
-        StagedDatagram::Chunk { start: 0, end: 1 }
+        StagedDatagram::Chunk {
+            chunk_idx: 0,
+            start: 0,
+            end: 1,
+        }
     } else {
         StagedDatagram::Owned {
             data: vec![0],

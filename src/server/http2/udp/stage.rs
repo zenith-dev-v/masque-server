@@ -1,7 +1,5 @@
 use std::borrow::Cow;
 
-use bytes::Bytes;
-
 // Keep enough descriptors for a 16 KiB DATA frame of 64-byte UDP payloads.
 // A burst of very short capsules must not pin its high-water mark on idle streams.
 pub(super) const RETAINED_DATAGRAMS: usize = 256;
@@ -54,13 +52,13 @@ impl StagedDatagram {
     }
 
     #[inline]
-    pub(super) fn as_slice<'a>(&'a self, chunks: &'a [Bytes]) -> &'a [u8] {
+    pub(super) fn as_slice<'a, B: AsRef<[u8]>>(&'a self, chunks: &'a [B]) -> &'a [u8] {
         match self {
             Self::Chunk {
                 chunk_idx,
                 start,
                 end,
-            } => &chunks[*chunk_idx][*start..*end],
+            } => &chunks[*chunk_idx].as_ref()[*start..*end],
             Self::Owned { data, offset } => &data[*offset..],
         }
     }
